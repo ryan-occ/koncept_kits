@@ -437,6 +437,7 @@ describe("drawing-first workflow", () => {
     const names = Object.keys(zip.files);
     for (const expected of [
       "README.txt", "BUILD_CONFIG.json", "PART_SPECS.json", "BILL_OF_MATERIALS.csv", "SPEC_SHEET.pdf",
+      "FABRICATION_GUIDE.pdf", "FABRICATION_GUIDE.txt",
       "drawings/side-r1.png", "drawings/top-r1.png", "renders/front-three-quarter.svg",
       "parts/KIT_PART_SHEETS.pdf", "parts/front-sheet.svg", "parts/front-drawing.png", "parts/hood-sheet.svg",
     ]) expect(names).toContain(expected);

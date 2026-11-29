@@ -17,7 +17,7 @@ import {
   drawingConditioning, drawingPrompt, includedParts, partConditioning, partDrawingPrompt, renderConditioning, renderPrompt,
   RENDER_BASE_VIEW, type FinishReference,
 } from "./domain/prompts";
-import { estimatePartSpecs, generatePartSpecs } from "./domain/part-specs";
+import { estimatePartSpecs, generatePartSpecs, specsKey, type VehicleFacts } from "./domain/part-specs";
 import { buildExportZip, slug } from "./export/package";
 import { SHEET_LAYOUT_VERSION, buildPartSheetSvg, partDrawingNumber } from "./export/part-sheet";
 import {
@@ -290,12 +290,19 @@ export class Studio {
     await Promise.all([worker(), worker(), worker()]);
   }
 
-  /** Part dimensions for the current config, cached per config signature. */
+  /** The selected car's verified size, when the vehicle library has a verified profile for it. */
+  private async vehicleFacts(config: BuildConfig): Promise<VehicleFacts | null> {
+    const profile = (await this.vehicles?.forDrawing({ make: config.make, model: config.model, year: config.year })) ?? null;
+    return profile ? { generation: profile.generation, yearFrom: profile.yearFrom, yearTo: profile.yearTo, dimensions: profile.dimensions } : null;
+  }
+
+  /** Part dimensions for the current config and the car's verified size, cached per both. */
   private async ensurePartSpecs(build: BuildRow): Promise<PartSpecCache> {
-    const signature = configSignature(build.config);
+    const vehicle = await this.vehicleFacts(build.config);
+    const signature = specsKey(build.config, vehicle);
     const cached = await this.store.getPartSpecs(build.id);
     if (cached && cached.signature === signature) return cached;
-    const generated = await generatePartSpecs(this.ai, build.config);
+    const generated = await generatePartSpecs(this.ai, build.config, vehicle);
     if (generated.source === "ai") await this.store.recordUsage("spec", generated.inputTokens, generated.outputTokens);
     const cache: PartSpecCache = { signature, specs: generated.specs, source: generated.source };
     await this.store.putPartSpecs(build.id, cache);
@@ -304,9 +311,10 @@ export class Studio {
 
   /** Cached specs if current, otherwise rule-based estimates (never calls the AI). */
   private async currentSpecs(build: BuildRow): Promise<PartSpecCache> {
-    const signature = configSignature(build.config);
+    const vehicle = await this.vehicleFacts(build.config);
+    const signature = specsKey(build.config, vehicle);
     const cached = await this.store.getPartSpecs(build.id);
-    return cached && cached.signature === signature ? cached : { signature, specs: estimatePartSpecs(build.config), source: "estimate" };
+    return cached && cached.signature === signature ? cached : { signature, specs: estimatePartSpecs(build.config, vehicle), source: "estimate" };
   }
 
   /** The measured production sheet (SVG) for one part's current close-up drawing. */
@@ -412,6 +420,7 @@ export class Studio {
       renders,
       specs: cache.specs,
       specSource: cache.source,
+      vehicle: await this.vehicleFacts(build.config),
     });
     return { filename: `${slug(build.name)}-production.zip`, zip };
   }

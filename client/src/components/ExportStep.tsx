@@ -51,6 +51,7 @@ export function ExportStep({ build, onError }: { build: BuildDto; onError: (mess
         <li><code>drawings/</code> — the 4 approved whole-car line drawings</li>
         <li><code>renders/</code> — {currentRenders ? `${currentRenders} render${currentRenders === 1 ? "" : "s"} made from the approved drawings` : "no renders yet (optional)"}</li>
         <li><code>SPEC_SHEET.pdf</code> — build summary with the side drawing and hero render</li>
+        <li><code>FABRICATION_GUIDE.pdf</code> — build instructions for the fabricator: materials list for quoting, then one page per part with its drawing, spec, mould split and sign-off checklist, all sized for this car</li>
         <li><code>parts/KIT_PART_SHEETS.pdf</code> — measured close-up sheet per kit part (plus SVG and raw drawing)</li>
         <li><code>BILL_OF_MATERIALS.csv</code>, <code>PART_SPECS.json</code>, <code>BUILD_CONFIG.json</code></li>
       </ul>

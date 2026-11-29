@@ -6,9 +6,32 @@
  */
 import { z } from "zod";
 import type { AiProvider } from "../ai";
-import { CF_MATERIALS } from "../../shared/catalog";
+import { CF_MATERIALS, type CfMaterial } from "../../shared/catalog";
 import { PART_LABELS, type BuildConfig, type PartId } from "../../shared/types";
+import type { VehicleDimensions } from "../../shared/vehicles";
 import { includedParts, vehicleName } from "./prompts";
+import { configSignature } from "./signature";
+
+/** Verified facts about the selected car (from the vehicle library), used to size the parts. */
+export interface VehicleFacts {
+  generation: string | null;
+  yearFrom: number;
+  yearTo: number;
+  dimensions: VehicleDimensions;
+}
+
+/** Specs depend on the config and on the car's verified size; either changing makes them stale. */
+export function specsKey(config: BuildConfig, vehicle?: VehicleFacts | null): string {
+  const d = vehicle?.dimensions;
+  return d ? `${configSignature(config)}:${d.lengthMm ?? "-"}x${d.widthMm ?? "-"}x${d.heightMm ?? "-"}/${d.wheelbaseMm ?? "-"}` : configSignature(config);
+}
+
+/** How the laminate is made, so specs match the fabrication guide. */
+export function resinSystemFor(cf: CfMaterial): string {
+  if (cf.pattern === "random") return "Epoxy, compression moulded (forged)";
+  if (cf.id === "dryCarbon") return "Epoxy pre-preg, autoclave cure";
+  return "Epoxy, vacuum-bagged layup";
+}
 
 export interface PartSpec {
   partId: PartId;
@@ -54,36 +77,92 @@ function material(config: BuildConfig, partId: PartId) {
   const painted = config.parts[partId].finish === "body";
   return {
     surfaceFinish: painted ? `Painted body colour — ${config.paint.name}` : `Exposed ${cf.name}, clear gloss`,
-    material: { grade: cf.name, layerCount: partId === "hood" ? 4 : 3, resinSystem: "Epoxy, autoclave cure" },
+    material: { grade: cf.name, layerCount: partId === "hood" ? 4 : 3, resinSystem: resinSystemFor(cf) },
   };
 }
 
-export function estimatePartSpecs(config: BuildConfig): PartSpec[] {
+/** Extra width of bumpers on a wide-body car: the flares add roughly 60-80 mm per side. */
+const WIDE_BODY_EXTRA_MM = 140;
+
+/**
+ * The length (as fitted) this car's own size implies for a part, or null when the
+ * verified profile has no figure for it. Bumpers span the car's width, side skirts
+ * the gap between the wheel arches, a rear wing stays inside the body width.
+ */
+export function fittedLength(partId: PartId, config: BuildConfig, vehicle?: VehicleFacts | null): number | null {
+  const d = vehicle?.dimensions;
+  if (!d) return null;
+  if ((partId === "front" || partId === "rear") && d.widthMm) return d.widthMm - 30 + (config.wideBody ? WIDE_BODY_EXTRA_MM : 0);
+  if (partId === "sides" && d.wheelbaseMm) return Math.max(1000, d.wheelbaseMm - 700);
+  if (partId === "wing" && d.widthMm) return Math.round(d.widthMm * 0.8);
+  return null;
+}
+
+export function estimatePartSpecs(config: BuildConfig, vehicle?: VehicleFacts | null): PartSpec[] {
   const scale = CATEGORY_SCALE[config.category] * (config.wideBody ? 1.04 : 1);
   return includedParts(config).map(partId => {
     const base = BASE[partId];
     const widen = config.wideBody && (partId === "front-fender" || partId === "rear-fender") ? 1.35 : 1;
+    const generic = Math.round(base.l * scale);
+    // With the car's verified size, the part is sized to this car; weight follows the length.
+    const fitted = fittedLength(partId, config, vehicle);
+    const length = fitted ?? generic;
     return {
       partId,
       name: PART_LABELS[partId],
       dimensions: {
-        length: Math.round(base.l * scale),
+        length,
         width: Math.round(base.w * scale * widen),
         height: Math.round(base.h * scale),
       },
       thickness: partId === "hood" ? 3 : 2.5,
-      weight: Math.round(base.kg * scale * widen * 10) / 10,
+      weight: Math.round(base.kg * scale * widen * (length / generic) * 10) / 10,
       mountingPoints: base.pts,
       ...material(config, partId),
-      notes: "Rule-based estimate — verify against the vehicle before fabrication.",
+      notes: fitted
+        ? "Rule-based estimate sized to this car's verified factory dimensions — verify on the vehicle before fabrication."
+        : "Rule-based estimate — verify against the vehicle before fabrication.",
     };
   });
 }
 
-export function partSpecPrompt(config: BuildConfig): string {
+export interface FitCheck { partId: PartId; ok: boolean; message: string }
+
+/**
+ * Compares each part's length with the size this car implies, so the guide can flag
+ * a spec that would not fit (an AI estimate for the wrong car, or a generic size).
+ */
+export function fitChecks(config: BuildConfig, specs: PartSpec[], vehicle?: VehicleFacts | null): FitCheck[] {
+  const d = vehicle?.dimensions;
+  if (!d) return [];
+  const out: FitCheck[] = [];
+  for (const s of specs) {
+    const expected = fittedLength(s.partId, config, vehicle);
+    const length = s.dimensions.length;
+    if (d.lengthMm && length > d.lengthMm) {
+      out.push({ partId: s.partId, ok: false, message: `${length} mm is longer than the whole car (${d.lengthMm} mm).` });
+    } else if (expected !== null) {
+      const off = Math.abs(length - expected) / expected;
+      out.push(length === expected
+        ? { partId: s.partId, ok: true, message: `${length} mm, sized from this car's verified dimensions.` }
+        : off <= 0.12
+        ? { partId: s.partId, ok: true, message: `${length} mm fits this car (about ${expected} mm expected).` }
+        : { partId: s.partId, ok: false, message: `${length} mm, but this car implies about ${expected} mm. Measure before making the plug.` });
+    }
+  }
+  return out;
+}
+
+export function partSpecPrompt(config: BuildConfig, vehicle?: VehicleFacts | null): string {
   const parts = includedParts(config).map(id => `- ${id}: ${PART_LABELS[id]}`).join("\n");
+  const d = vehicle?.dimensions;
+  const size = d ? [
+    d.lengthMm && `length ${d.lengthMm} mm`, d.widthMm && `width ${d.widthMm} mm`,
+    d.heightMm && `height ${d.heightMm} mm`, d.wheelbaseMm && `wheelbase ${d.wheelbaseMm} mm`,
+  ].filter(Boolean) : [];
   return [
     `You are an automotive composites engineer. Estimate production dimensions for aftermarket body-kit parts on a ${vehicleName(config)} (${config.bodyStyle}, ${config.category})${config.wideBody ? " with a wide-body conversion" : ""}, kit style "${config.kitStyleLabel}".`,
+    ...(size.length ? [`VERIFIED FACTORY SIZE of this car (${vehicle!.generation ? `${vehicle!.generation} generation, ` : ""}model years ${vehicle!.yearFrom}-${vehicle!.yearTo}): ${size.join(", ")}. Every part must fit these dimensions.`] : []),
     `Parts:\n${parts}`,
     `Use the real vehicle's published dimensions where you know them (overall width, wheelbase, track). Give each part's bounding envelope in millimetres (length = across/along the car as fitted, width = depth, height), laminate thickness in mm, finished weight in kg, number of mounting points, and one short note.`,
     `Reply with JSON only: {"parts":[{"partId":"front","length":0,"width":0,"height":0,"thickness":0,"weightKg":0,"mountingPoints":0,"notes":""}]}`,
@@ -93,11 +172,12 @@ export function partSpecPrompt(config: BuildConfig): string {
 export async function generatePartSpecs(
   ai: AiProvider,
   config: BuildConfig,
+  vehicle?: VehicleFacts | null,
 ): Promise<{ specs: PartSpec[]; source: "ai" | "estimate"; inputTokens: number; outputTokens: number }> {
-  const estimates = estimatePartSpecs(config);
+  const estimates = estimatePartSpecs(config, vehicle);
   if (ai.mode === "mock" || estimates.length === 0) return { specs: estimates, source: "estimate", inputTokens: 0, outputTokens: 0 };
   try {
-    const result = await ai.json(partSpecPrompt(config));
+    const result = await ai.json(partSpecPrompt(config, vehicle));
     const parsed = AiResponse.parse(result.value);
     const byId = new Map(parsed.parts.map(p => [p.partId, p]));
     // Every included part must come back; otherwise fall back wholesale so the package is consistent.

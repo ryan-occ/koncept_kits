@@ -4,6 +4,7 @@
  *   README.txt                 what is in the package and its status
  *   BUILD_CONFIG.json          exact configuration + signature the drawings were approved for
  *   SPEC_SHEET.pdf             summary sheet with the approved side drawing and hero render
+ *   FABRICATION_GUIDE.pdf/.txt how to build the kit: plug, mould, layup, trim, fit, finish
  *   BILL_OF_MATERIALS.csv      one row per included part
  *   PART_SPECS.json            per-part dimensions (AI or rule-based estimate)
  *   drawings/<view>.png        approved whole-car line drawings
@@ -19,10 +20,11 @@ import {
   DRAWING_VIEW_LABELS, PART_LABELS, RENDER_ANGLE_LABELS,
   type BuildConfig, type DrawingView, type PartId, type RenderAngle,
 } from "../../shared/types";
-import type { PartSpec } from "../domain/part-specs";
+import type { PartSpec, VehicleFacts } from "../domain/part-specs";
 import { vehicleName } from "../domain/prompts";
 import SVGtoPDF from "svg-to-pdfkit";
 import { INDICATIVE_HOLES_NOTE } from "./part-sheet";
+import { fabricationGuide, fabricationGuidePdf, fabricationGuideText } from "./fabrication-guide";
 
 export interface ExportInput {
   buildId: number;
@@ -36,6 +38,8 @@ export interface ExportInput {
   partSheets: Array<{ partId: PartId; svg: string; drawing: { data: Buffer; mime: string } }>;
   specs: PartSpec[];
   specSource: "ai" | "estimate";
+  /** The car's verified size from the vehicle library, when it has a verified profile. */
+  vehicle?: VehicleFacts | null;
   now?: Date;
 }
 
@@ -137,6 +141,7 @@ function readme(input: ExportInput): string {
     `Contents:`,
     `  BUILD_CONFIG.json        exact configuration the drawings were approved for`,
     `  SPEC_SHEET.pdf           summary sheet`,
+    `  FABRICATION_GUIDE.pdf    how to build the kit (also as FABRICATION_GUIDE.txt)`,
     `  BILL_OF_MATERIALS.csv    one row per part`,
     `  PART_SPECS.json          per-part dimensions`,
     `  drawings/                approved whole-car line drawings (${input.drawings.map(d => DRAWING_VIEW_LABELS[d.view]).join(", ")})`,
@@ -157,6 +162,12 @@ export async function buildExportZip(input: ExportInput): Promise<Buffer> {
   zip.file("PART_SPECS.json", JSON.stringify({ source: input.specSource, parts: input.specs }, null, 2));
   zip.file("BILL_OF_MATERIALS.csv", billOfMaterials(input));
   zip.file("SPEC_SHEET.pdf", await specSheetPdf(input));
+  const guide = fabricationGuide({
+    ...input,
+    partDrawings: Object.fromEntries(input.partSheets.map(sheet => [sheet.partId, sheet.drawing])),
+  });
+  zip.file("FABRICATION_GUIDE.pdf", await fabricationGuidePdf(guide));
+  zip.file("FABRICATION_GUIDE.txt", fabricationGuideText(guide));
 
   for (const d of input.drawings) zip.file(`drawings/${d.view}-r${d.revision}.${ext(d.mime)}`, d.data);
   for (const r of input.renders) zip.file(`renders/${r.angle}.${ext(r.mime)}`, r.data);
