@@ -83,7 +83,8 @@ export class Studio {
         name: b.name,
         updatedAt: b.updatedAt.toISOString(),
         stage: renders.length ? "rendered" : set?.status === "approved" ? "approved" : set ? "drawings" : "configure",
-        thumbnailUrl: hero ? `/api/renders/${hero.id}` : side ? `/api/builds/${b.id}/drawings/${side.view}?rev=${side.revision}` : null,
+        // Small previews: the list would otherwise download every build's full-size render.
+        thumbnailUrl: hero ? `/api/renders/${hero.id}?thumb=1` : side ? `/api/builds/${b.id}/drawings/${side.view}?rev=${side.revision}&thumb=1` : null,
       } satisfies BuildSummaryDto;
     }));
   }
@@ -145,6 +146,16 @@ export class Studio {
 
   async createBuild(name: string, config: BuildConfig) {
     return this.getBuild((await this.store.createBuild(name, config)).id);
+  }
+
+  /**
+   * A new build with the same car and kit settings, to try a variation. Drawings and
+   * renders are not copied: they belong to the exact settings they were approved for.
+   */
+  async duplicateBuild(id: number) {
+    const build = await this.requireBuild(id);
+    const name = `${build.name.slice(0, 73)} (copy)`;
+    return this.createBuild(name, build.config);
   }
 
   async updateBuild(id: number, patch: { name?: string; config?: BuildConfig }) {

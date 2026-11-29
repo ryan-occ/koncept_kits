@@ -248,6 +248,39 @@ export function App() {
     }
   };
 
+  /**
+   * Drawings, part sizes and fit checks are only as accurate as the car's verified profile,
+   * so offer to verify it first. Declining goes back to the Build step, where the profile card is.
+   */
+  const generateDrawings = async () => {
+    if (!build) return;
+    const { make, model, year } = build.config;
+    const profile = await api.vehicleProfile({ make, model, year }).catch(() => null);
+    if (profile?.status !== "verified" && !window.confirm(
+      `The ${year} ${make} ${model} has no verified vehicle profile yet. Drawings, part sizes and fit checks are more accurate ` +
+      `once the car is researched and verified (Build step, Vehicle profile).\n\nGenerate drawings anyway?`,
+    )) {
+      setStep("build");
+      return;
+    }
+    await act(api.generateDrawings);
+  };
+
+  /** Copies the car and kit settings into a new build, so a variation doesn't mean re-entering everything. */
+  const duplicateBuild = async () => {
+    if (!build) return;
+    setError(null);
+    try {
+      await flush();
+      const copy = await api.duplicateBuild(build.id);
+      await refreshList();
+      setBuild(copy);
+      setStep("build");
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+
   const deleteBuild = async () => {
     if (!build || !window.confirm(`Delete "${build.name}" with its drawings and renders? This can't be undone.`)) return;
     try {
@@ -288,6 +321,8 @@ export function App() {
           </div>
         ) : (
           <div className="main-inner">
+            {/* The name is an editable field, so the page title is given to screen readers separately. */}
+            <h1 className="visually-hidden">{build.name}</h1>
             <div className="topbar">
               <input
                 className="name-input"
@@ -300,6 +335,7 @@ export function App() {
               <span className="save-state" aria-live="polite">
                 {saving === "pending" || saving === "saving" ? "Saving…" : saving === "saved" ? "Saved" : ""}
               </span>
+              <button className="btn" onClick={duplicateBuild} disabled={jobRunning} title="New build with the same car and kit settings">Duplicate</button>
               <button className="btn danger" onClick={deleteBuild} disabled={jobRunning}>Delete</button>
             </div>
 
@@ -355,7 +391,7 @@ export function App() {
               <DrawingsStep
                 build={build}
                 usage={usage}
-                onGenerate={() => act(api.generateDrawings)}
+                onGenerate={generateDrawings}
                 onRedraw={(views, notes) => act(id => api.redraw(id, views, notes))}
                 onApprove={async () => { const next = await act(api.approve); if (next) setStep("renders"); }}
                 onReopen={() => act(api.reopen)}

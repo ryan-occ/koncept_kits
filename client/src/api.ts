@@ -49,6 +49,7 @@ export const api = {
   createBuild: (name: string, config: BuildConfig) => request<BuildDto>("POST", "/api/builds", { name, config }),
   updateBuild: (id: number, patch: { name?: string; config?: BuildConfig }) => request<BuildDto>("PATCH", `/api/builds/${id}`, patch),
   deleteBuild: (id: number) => request<void>("DELETE", `/api/builds/${id}`),
+  duplicateBuild: (id: number) => request<BuildDto>("POST", `/api/builds/${id}/duplicate`),
   generateDrawings: (id: number) => request<BuildDto>("POST", `/api/builds/${id}/drawings`),
   redraw: (id: number, views: DrawingKey[], notes: string) => request<BuildDto>("POST", `/api/builds/${id}/drawings/redraw`, { views, notes }),
   approve: (id: number) => request<BuildDto>("POST", `/api/builds/${id}/drawings/approve`),

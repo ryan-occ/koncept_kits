@@ -100,7 +100,7 @@ export function DrawingsStep({ build, usage, onGenerate, onRedraw, onApprove, on
                   <span className="placeholder"><span className="spinner" /> Drawing {view}…</span>
                 ) : drawing ? (
                   <a href={drawing.url} target="_blank" rel="noreferrer" title="Open full size">
-                    <img src={drawing.url} alt={`${DRAWING_VIEW_LABELS[view]} line drawing`} />
+                    <img src={drawing.url} alt={`${DRAWING_VIEW_LABELS[view]} line drawing`} loading="lazy" decoding="async" />
                   </a>
                 ) : (
                   <span className="placeholder">{failed ? "Not drawn" : "Waiting"}</span>
@@ -141,7 +141,7 @@ export function DrawingsStep({ build, usage, onGenerate, onRedraw, onApprove, on
                     <span className="placeholder"><span className="spinner" /> Drawing part…</span>
                   ) : sheet ? (
                     <a href={sheet.sheetUrl} target="_blank" rel="noreferrer" title="Open the measured sheet full size">
-                      <img src={sheet.sheetUrl} alt={`${PART_LABELS[partId]} measured sheet`} />
+                      <img src={sheet.sheetUrl} alt={`${PART_LABELS[partId]} measured sheet`} loading="lazy" decoding="async" />
                     </a>
                   ) : (
                     <span className="placeholder">{failed ? "Not drawn" : "Waiting"}</span>

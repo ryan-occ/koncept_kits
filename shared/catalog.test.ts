@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { getCuratedBodyStylesForModel, getCuratedSignatureCuesForModel } from "./car-rules";
 import { CAR_DB, getBodyStyleChoices, getHondaFactoryVariants, getVehicleCategory } from "./catalog";
 import { defaultConfig, withVehicle } from "./defaults";
-import { BuildConfigSchema } from "./types";
+import { BuildConfigSchema } from "./schemas";
 
 describe("Honda vehicle catalog", () => {
   it("offers model years from 2000 onward for Honda's main lineup", () => {
@@ -85,5 +85,29 @@ describe("Golf GTI generations", () => {
     expect(getBodyStyleChoices("Volkswagen", "Golf GTI (Mk7)").default).toBe("hatchback");
     expect(getCuratedBodyStylesForModel("Volkswagen", "Golf GTI (Mk6)")).toEqual(["hatchback"]);
     expect(getCuratedSignatureCuesForModel("Volkswagen", "Golf GTI (Mk7)")?.length).toBe(3);
+  });
+});
+
+describe("one body-style table for the menus and the server", () => {
+  it("gives the server exactly the styles the build form offers for every built-in car", async () => {
+    const { getCuratedBodyStyles } = await import("./catalog");
+    for (const [make, models] of Object.entries(CAR_DB)) {
+      for (const model of Object.keys(models)) {
+        const curated = getCuratedBodyStyles(make, model);
+        if (!curated) continue;
+        expect(getCuratedBodyStylesForModel(make, model), `${make} ${model}`).toEqual(curated);
+        expect(getBodyStyleChoices(make, model).options, `${make} ${model}`).toEqual(curated);
+      }
+    }
+    expect(getCuratedBodyStylesForModel("Toyota", "Prius")).toEqual(["hatchback"]);
+    expect(getCuratedBodyStylesForModel("BYD", "Yangwang U9")).toEqual(["coupe"]);
+  });
+
+  it("keeps built-in model names unique across makes, since categories are keyed by model", () => {
+    const owners = new Map<string, string[]>();
+    for (const [make, models] of Object.entries(CAR_DB)) {
+      for (const model of Object.keys(models)) owners.set(model, [...(owners.get(model) ?? []), make]);
+    }
+    expect([...owners].filter(([, makes]) => makes.length > 1)).toEqual([]);
   });
 });

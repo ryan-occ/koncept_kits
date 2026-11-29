@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { PaintLibrary } from "./paint-library";
 import { renderPrompt } from "./domain/prompts";
 import { defaultConfig } from "../shared/defaults";
-import { BuildConfigSchema } from "../shared/types";
+import { BuildConfigSchema } from "../shared/schemas";
 
 const KEY = "kits-test-key-0123456789abcdefghijklmnop";
 const teal = { id: 1, name: "Teal metallic", hex: "#3E757C", finish: "gloss clear, medium metallic flake (65%)", updatedAt: "2026-11-26T10:00:00.000Z" };

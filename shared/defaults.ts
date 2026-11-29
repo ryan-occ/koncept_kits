@@ -2,7 +2,7 @@ import {
   CAR_DB, CATEGORY_KIT_STYLES, CF_MATERIALS, PAINTS, RIM_COLORS, RIM_STYLES,
   getBodyStyleChoices, getHondaFactoryVariant, getVehicleCategory,
 } from "./catalog";
-import { getCompatibleSpoilerTypes, isTrackWingKitId } from "./car-rules";
+import { getCompatibleSpoilerTypes, isTrackWingKitId } from "./aero-rules";
 import { PART_IDS, type BuildConfig, type RearAero } from "./types";
 
 export type VehicleNameParts = Pick<BuildConfig, "make" | "model">;

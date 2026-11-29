@@ -1,6 +1,8 @@
 import express, { type NextFunction, type Request, type Response } from "express";
 import { z } from "zod";
 import { AiError } from "./ai";
+import { BuildConfigSchema } from "../shared/schemas";
+import { shrinkPng } from "./export/images";
 import type { PaintLibrary } from "./paint-library";
 import { Studio, StudioError } from "./studio";
 import type { VehicleLibrary } from "./vehicles/library";
@@ -8,7 +10,7 @@ import { vehiclesRouter } from "./vehicles/routes";
 import type { VehicleCatalog } from "../shared/vehicles";
 import { CAR_DB, getHondaFactoryVariant } from "../shared/catalog";
 import {
-  BuildConfigSchema, DRAWING_VIEWS, favoriteVehicleKey, PART_IDS, RENDER_ANGLES, partKey,
+  DRAWING_VIEWS, favoriteVehicleKey, PART_IDS, RENDER_ANGLES, partKey,
   type DrawingKey, type FavoriteVehicle, type FavoriteVehicleBackup, type PartId,
 } from "../shared/types";
 
@@ -166,11 +168,28 @@ function isBodyParserError(error: unknown, type: string): boolean {
   return typeof error === "object" && error !== null && (error as { type?: unknown }).type === type;
 }
 
-function sendImage(res: Response, image: { data: Buffer; mime: string }) {
+/** Width of the small previews the build list shows (enough for sharp display on high-density screens). */
+export const THUMBNAIL_WIDTH = 192;
+const thumbnails = new Map<string, { data: Buffer; mime: string }>();
+
+/**
+ * `?thumb=1` sends a small preview instead of the full image (a full render is about 2 MB).
+ * Images never change for a URL, so previews are kept in a small in-memory cache.
+ */
+function sendImage(req: Request, res: Response, key: string, image: { data: Buffer; mime: string }) {
+  let out = image;
+  if (req.query.thumb === "1") {
+    const cached = thumbnails.get(key);
+    out = cached ?? shrinkPng(image, { maxWidth: THUMBNAIL_WIDTH });
+    if (!cached) {
+      if (thumbnails.size >= 300) thumbnails.delete(thumbnails.keys().next().value!);
+      thumbnails.set(key, out);
+    }
+  }
   // URLs carry a revision or a unique render id, so the bytes never change.
-  res.setHeader("Content-Type", image.mime);
+  res.setHeader("Content-Type", out.mime);
   res.setHeader("Cache-Control", "private, max-age=31536000, immutable");
-  res.send(image.data);
+  res.send(out.data);
 }
 
 export function apiRouter(studio: Studio, library?: VehicleLibrary, paintLibrary?: PaintLibrary) {
@@ -221,6 +240,7 @@ export function apiRouter(studio: Studio, library?: VehicleLibrary, paintLibrary
     const body = CreateBody.parse(req.body);
     res.status(201).json(await studio.createBuild(body.name, body.config));
   }));
+  router.post("/builds/:id/duplicate", wrap(async (req, res) => res.status(201).json(await studio.duplicateBuild(id(req)))));
   router.get("/builds/:id", wrap(async (req, res) => res.json(await studio.getBuild(id(req)))));
   router.patch("/builds/:id", wrap(async (req, res) => res.json(await studio.updateBuild(id(req), UpdateBody.parse(req.body)))));
   router.delete("/builds/:id", wrap(async (req, res) => {
@@ -241,7 +261,7 @@ export function apiRouter(studio: Studio, library?: VehicleLibrary, paintLibrary
     const set = await studio.store.getDrawingSet(id(req));
     const drawing = set ? await studio.store.getDrawing(set.id, view) : null;
     if (!drawing) throw new StudioError("Drawing not found.", 404, "NOT_FOUND");
-    sendImage(res, drawing);
+    sendImage(req, res, `drawing:${set!.id}:${view}:${drawing.revision}`, drawing);
   }));
 
   router.get("/builds/:id/parts/:partId/sheet.svg", wrap(async (req, res) => {
@@ -261,7 +281,7 @@ export function apiRouter(studio: Studio, library?: VehicleLibrary, paintLibrary
   router.get("/renders/:id", wrap(async (req, res) => {
     const render = await studio.store.getRender(id(req));
     if (!render) throw new StudioError("Render not found.", 404, "NOT_FOUND");
-    sendImage(res, render);
+    sendImage(req, res, `render:${render.id}`, render);
   }));
 
   router.get("/builds/:id/export", wrap(async (req, res) => {
