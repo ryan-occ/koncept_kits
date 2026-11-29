@@ -801,7 +801,7 @@ const MODEL_CATEGORY_MAP: Record<string, VehicleCategory> = {
   "Highlander": "crossover",
   "Hilux": "pickup",
   "4Runner": "suv",
-  "Prius": "sedan",
+  "Prius": "hatchback",
   "Tacoma": "pickup",
   "Tundra": "pickup",
   // Honda — production models
@@ -966,8 +966,12 @@ const MODEL_CATEGORY_MAP: Record<string, VehicleCategory> = {
   "V90": "wagon",
 };
 
+/**
+ * Categories are keyed by model name; a "Make:Model" key overrides that for a model
+ * name two makes share (a test keeps built-in model names unique).
+ */
 export function getVehicleCategory(make: string, model: string): VehicleCategory {
-  return MODEL_CATEGORY_MAP[model] ?? "sports-coupe";
+  return MODEL_CATEGORY_MAP[`${make}:${model}`] ?? MODEL_CATEGORY_MAP[model] ?? "sports-coupe";
 }
 
 export function isCuratedModel(model: string): boolean {
@@ -1025,9 +1029,11 @@ const MODEL_BODY_STYLE_OPTIONS: Record<string, { options: BodyStyle[]; default: 
   "Mazda:MX-5 Miata": { options: ["convertible"], default: "convertible" },
 };
 
-// Curated catalog factory body style — mirrors api-server KNOWN_MODEL_BODY_STYLES.
+// Curated catalog factory body style. The server checks requests against this table too (getCuratedBodyStyles).
 // Only single-style entries (multi-style models live in MODEL_BODY_STYLE_OPTIONS).
 const CURATED_MODEL_BODY_STYLE: Record<string, BodyStyle> = {
+  // The current Prius is a five-door liftback; the U9 is a two-door coupe.
+  "Toyota:Prius": "hatchback", "BYD:Yangwang U9": "coupe",
   "BMW:M3": "sedan", "BMW:M5": "sedan", "Mercedes-Benz:AMG C63": "sedan",
   "Mercedes-Benz:AMG E63": "sedan", "Mercedes-Benz:S-Class": "sedan",
   "Porsche:Panamera": "sedan", "Porsche:Taycan Turbo": "sedan",
@@ -1191,6 +1197,21 @@ const AI_CATEGORY_BODY_STYLE_FALLBACK: Record<VehicleCategory, { options: BodySt
   "crossover":      { options: ["suv"], default: "suv" },
   "minivan":        { options: ["suv"], default: "suv" },
 };
+
+/**
+ * The body styles a curated car may have, or null for a car the app does not know
+ * (one added through the vehicle library), where the user's choice stands.
+ * The server checks requests against this same table, so the menus and the server agree.
+ */
+export function getCuratedBodyStyles(make: string, model: string): BodyStyle[] | null {
+  const key = `${make}:${model}`;
+  const explicit = MODEL_BODY_STYLE_OPTIONS[key];
+  if (explicit) return explicit.options;
+  const override = CURATED_MODEL_BODY_STYLE[key];
+  if (override) return [override];
+  if (isCuratedModel(model)) return [CATEGORY_DEFAULT_BODY_STYLE[getVehicleCategory(make, model)]];
+  return null;
+}
 
 export function getBodyStyleChoices(
   make: string,

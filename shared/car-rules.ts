@@ -84,127 +84,10 @@ export function buildKitFinishesSignature(effective: KitPartFinishes): string {
   return activeKitPartIds(effective).map(id => `${id}:${effective[id]}`).join(",");
 }
 
-// ─── Body-fit rear aero policy ───────────────────────────────────────────────
-
-export type RearAeroType = "gt-wing" | "duck-tail" | "boot-lip" | "roofline-lip" | "deck-lid-lip" | "bed-rail-spoiler" | "none";
-
-export type RearWingMounting = "swan-neck" | "pedestal" | "trunk-mount";
-
-export interface SpoilerOption {
-  type: RearAeroType;
-  label: string;
-  description: string;
-}
-
-const SPOILER_LABELS: Record<RearAeroType, string> = {
-  "gt-wing": "GT Wing",
-  "duck-tail": "Duck-Tail",
-  "boot-lip": "Boot Lip",
-  "roofline-lip": "Roofline Lip",
-  "deck-lid-lip": "Deck Lid Lip",
-  "bed-rail-spoiler": "Bed-Rail Spoiler",
-  "none": "None",
-};
-
-const SPOILER_DESCRIPTIONS: Record<RearAeroType, string> = {
-  "gt-wing": "Elevated race-grade wing with swan-neck stanchions for maximum downforce",
-  "duck-tail": "Classic integrated duck-tail moulded into the deck lid for subtle rear downforce",
-  "boot-lip": "Flush surface-bonded lip spoiler on the boot lid trailing edge, minimal profile",
-  "roofline-lip": "Slim roofline lip bonded along the top rear edge of the roof or hatch",
-  "deck-lid-lip": "Low-profile deck lid lip preserving the convertible roofline silhouette",
-  "bed-rail-spoiler": "Bed-rail or tailgate lip reducing bed-turbulence drag on the truck body",
-  "none": "Clean tail — no spoiler or wing",
-};
-
-/** Compatible spoiler types per body style. First entry is the body-type default. */
-const BODY_STYLE_COMPATIBLE_SPOILERS: Record<string, ReadonlyArray<RearAeroType>> = {
-  sedan:       ["boot-lip", "duck-tail", "gt-wing"],
-  coupe:       ["duck-tail", "boot-lip", "gt-wing"],
-  hatchback:   ["roofline-lip", "duck-tail", "gt-wing"],
-  wagon:       ["roofline-lip", "boot-lip"],
-  suv:         ["roofline-lip", "gt-wing"],
-  convertible: ["deck-lid-lip", "boot-lip"],
-  truck:       ["bed-rail-spoiler"],
-};
-
-/** Compatible spoiler types per vehicle category. First entry is the default. */
-const CATEGORY_COMPATIBLE_SPOILERS: Record<string, ReadonlyArray<RearAeroType>> = {
-  "sports-coupe": ["duck-tail", "boot-lip", "gt-wing"],
-  "hypercar":     ["gt-wing"],
-  "suv":          ["roofline-lip", "gt-wing"],
-  "muscle":       ["duck-tail", "boot-lip", "gt-wing"],
-  "sedan":        ["boot-lip", "duck-tail", "gt-wing"],
-  "grand-tourer": ["boot-lip", "duck-tail"],
-  "wagon":        ["roofline-lip", "boot-lip"],
-  "classic":      ["duck-tail", "boot-lip", "gt-wing"],
-  "pickup":       ["bed-rail-spoiler"],
-  "hatchback":    ["roofline-lip", "duck-tail", "gt-wing"],
-  "crossover":    ["roofline-lip", "gt-wing"],
-  "minivan":      ["roofline-lip"],
-};
-
-/** Returns the list of RearAeroType values compatible with the given body style / category. */
-export function getCompatibleSpoilerTypes(bodyStyle: string, vehicleCategory: string): ReadonlyArray<RearAeroType> {
-  return BODY_STYLE_COMPATIBLE_SPOILERS[bodyStyle] ?? CATEGORY_COMPATIBLE_SPOILERS[vehicleCategory] ?? ["boot-lip", "duck-tail", "gt-wing"];
-}
-
-/** Returns the default (first) spoiler type for a body style / category without kit overrides. */
-export function getDefaultSpoilerType(bodyStyle: string, vehicleCategory: string): RearAeroType {
-  return getCompatibleSpoilerTypes(bodyStyle, vehicleCategory)[0] ?? "boot-lip";
-}
-
-/** Builds full SpoilerOption metadata for an array of types. */
-export function buildSpoilerOptions(types: ReadonlyArray<RearAeroType>): SpoilerOption[] {
-  return types.map(t => ({ type: t, label: SPOILER_LABELS[t], description: SPOILER_DESCRIPTIONS[t] }));
-}
-
-/** Returns true if the kit style ID forces a GT wing (track/race/drag kits). */
-export function isTrackWingKitId(kitStyleId: string): boolean {
-  return TRACK_WING_KIT_IDS.has(kitStyleId);
-}
-
-/**
- * Kit IDs whose theme clearly calls for a tall GT/race wing.
- * Used when the specific kit ID is known (render pipeline).
- */
-const TRACK_WING_KIT_IDS = new Set([
-  "gt3-track",
-  "gt4-street",
-  "time-attack",
-  "lemans-proto",
-  "trofeo-comp",
-  "circuit-king",
-  "drag-racer",
-  "rs-avant-race",
-  "squadra-corse",
-  "aero-pure",
-  "endurance-gt",
-  "shooting-brake-gt",
-]);
-
-/**
- * Kit name patterns whose theme clearly calls for a tall GT/race wing.
- * Used when only the human-readable kit name is available (spec pipeline).
- */
-const TRACK_WING_KIT_NAME_PATTERNS = [
-  /gt3\s*track/i,
-  /gt4\s*street/i,
-  /time\s*attack/i,
-  /le\s*mans\s*proto/i,
-  /trofeo\s*comp/i,
-  /circuit\s*king/i,
-  /drag\s*racer/i,
-  /rs\s*avant\s*race/i,
-  /squadra\s*corse/i,
-  /aerodynamica\s*pure/i,
-  /endurance\s*gt/i,
-  /shooting\s*brake\s*gt/i,
-];
-
-/** Returns true if the kit name matches a track/race/drag wing kit. */
-export function isTrackWingKitName(kitName: string): boolean {
-  return TRACK_WING_KIT_NAME_PATTERNS.some(p => p.test(kitName));
-}
+// Rear-aero rules live in aero-rules.ts so the client can use them without this file's prompt text.
+export * from "./aero-rules";
+import { isTrackWingKitId, isTrackWingKitName, type RearAeroType, type RearWingMounting } from "./aero-rules";
+import { getCuratedBodyStyles } from "./catalog";
 
 /**
  * Derive the appropriate rear aero type when both body style and kit name are available.
@@ -278,7 +161,7 @@ export function getRearAeroType(
   rearSpoilerEnabled?: boolean
 ): RearAeroType {
   if (rearSpoilerEnabled === false) return "none";
-  if (TRACK_WING_KIT_IDS.has(kitStyleId)) return "gt-wing";
+  if (isTrackWingKitId(kitStyleId)) return "gt-wing";
   if (vehicleCategory === "hypercar") return "gt-wing";
 
   switch (bodyStyle) {
@@ -412,260 +295,10 @@ export interface AngleConfig {
 
 // ─── Body style inference ────────────────────────────────────────────────────
 
-const KNOWN_MODEL_BODY_STYLES: Record<string, BodyStyle> = {
-  // Sedans
-  "BMW:M3": "sedan",
-  "BMW:M5": "sedan",
-  "Mercedes-Benz:AMG C63": "sedan",
-  "Mercedes-Benz:AMG E63": "sedan",
-  "Mercedes-Benz:S-Class": "sedan",
-  "Porsche:Panamera": "sedan",
-  "Porsche:Taycan Turbo": "sedan",
-  "Rolls-Royce:Ghost": "sedan",
-  "Rolls-Royce:Spectre": "sedan",
-  "Audi:RS7": "sedan",
-  "Dodge:Charger Scat Pack": "sedan",
-  "Tesla:Model S Plaid": "sedan",
-  // Coupes
-  "BMW:M2": "coupe",
-  "BMW:M4": "coupe",
-  "BMW:M8": "coupe",
-  "BMW:8 Series": "coupe",
-  "Mercedes-Benz:AMG GT": "coupe",
-  "Mercedes-Benz:SL 63 AMG": "convertible",
-  "Porsche:911 Carrera S": "coupe",
-  "Porsche:911 GT3": "coupe",
-  "Porsche:911 Turbo S": "coupe",
-  "Bentley:Continental GT": "coupe",
-  "Ferrari:296 GTB": "coupe",
-  "Ferrari:Roma": "coupe",
-  "Ferrari:F8 Tributo": "coupe",
-  "Ferrari:SF90 Stradale": "coupe",
-  "Lamborghini:Huracán EVO": "coupe",
-  "Lamborghini:Huracán Tecnica": "coupe",
-  "Lamborghini:Revuelto": "coupe",
-  "McLaren:720S": "coupe",
-  "McLaren:765LT": "coupe",
-  "McLaren:Artura": "coupe",
-  "Audi:R8": "coupe",
-  "Audi:RS5": "coupe",
-  "Audi:e-tron GT RS": "sedan",
-  "Aston Martin:Vantage": "coupe",
-  "Aston Martin:DB12": "coupe",
-  "Ford:GT": "coupe",
-  "Ford:Mustang GT500": "coupe",
-  "Ford:Mustang Dark Horse": "coupe",
-  "Chevrolet:Corvette Z06": "coupe",
-  "Chevrolet:Corvette E-Ray": "coupe",
-  "Chevrolet:Camaro ZL1": "coupe",
-  "Nissan:GT-R Nismo": "coupe",
-  "Nissan:Z": "coupe",
-  "Toyota:GR Supra": "coupe",
-  "Toyota:GR86": "coupe",
-  "Dodge:Challenger SRT Demon": "coupe",
-  // Classic cars — all 2-door coupes/hardtops (E-Type and Cobra treated as coupe for kit pipeline)
-  "Ford:Model B (Deuce Coupe)": "coupe",
-  "Chevrolet:Bel Air": "coupe",
-  "Jaguar:E-Type": "coupe",
-  "Shelby:Cobra 289": "coupe",
-  "Chevrolet:Corvette Sting Ray": "coupe",
-  "Ford:Mustang (1st Gen)": "coupe",
-  "Pontiac:GTO": "coupe",
-  "Ford:GT40": "coupe",
-  "Shelby:GT500": "coupe",
-  "Chevrolet:Camaro SS": "coupe",
-  "Dodge:Charger R/T": "coupe",
-  "Pontiac:Firebird Trans Am": "coupe",
-  "Plymouth:'Cuda": "coupe",
-  "Chevrolet:Chevelle SS": "coupe",
-  "Dodge:Challenger R/T": "coupe",
-  "Plymouth:HEMI 'Cuda": "coupe",
-  "Datsun:240Z": "coupe",
-  "Porsche:911 Carrera RS 2.7": "coupe",
-  "Lamborghini:Countach LP400": "coupe",
-  "BMW:2002 Turbo": "coupe",
-  "Ferrari:288 GTO": "coupe",
-  "Porsche:959": "coupe",
-  "Buick:GNX": "coupe",
-  "Nissan:Skyline GT-R R32": "coupe",
-  "Acura:NSX (NA1)": "coupe",
-  "Bugatti:EB110": "coupe",
-  "Mazda:RX-7 FD": "coupe",
-  "McLaren:F1": "coupe",
-  "Toyota:Supra MK4 (A80)": "coupe",
-  "Nissan:Skyline GT-R R34": "coupe",
-  // Hatchbacks
-  "Toyota:GR Yaris": "hatchback",
-  "Audi:RS3": "hatchback",
-  // Wagons
-  "Audi:RS6 Avant": "wagon",
-  // SUVs / Crossovers
-  "BMW:X5 M": "suv",
-  "BMW:X6 M": "suv",
-  "Mercedes-Benz:G-Class": "suv",
-  "Lamborghini:Urus S": "suv",
-  "Ferrari:Purosangue": "suv",
-  "Rolls-Royce:Cullinan": "suv",
-  "Bentley:Bentayga": "suv",
-  "Aston Martin:DBX707": "suv",
-  "Toyota:Land Cruiser 300": "suv",
-  "Nissan:Patrol": "suv",
-  "Tesla:Cybertruck": "truck",
-  // Honda
-  "Honda:Civic Type R (FL5)": "hatchback",
-  "Honda:Civic Type R (FK8)": "hatchback",
-  "Honda:Civic Type R (EP3)": "hatchback",
-  "Honda:Civic Type R (FD2)": "sedan",
-  "Honda:Civic Type R (FK2)": "hatchback",
-  "Honda:Civic Type R (EK9)": "hatchback",
-  "Honda:S2000": "convertible",
-  "Honda:NSX (NA2)": "coupe",
-  "Honda:CR-Z": "coupe",
-  "Honda:Insight": "sedan",
-  "Honda:Element": "suv",
-  "Honda:Crosstour": "wagon",
-  "Honda:Passport": "suv",
-  "Honda:Integra Type R (DC2)": "coupe",
-  "Honda:Prelude (5th Gen)": "coupe",
-  "Honda:Prelude (6th Gen)": "coupe",
-  // Volkswagen
-  "Volkswagen:Golf R (Mk8)": "hatchback",
-  "Volkswagen:Golf GTI (Mk8)": "hatchback",
-  "Volkswagen:Golf GTI (Mk7)": "hatchback",
-  "Volkswagen:Golf GTI (Mk6)": "hatchback",
-  "Volkswagen:Golf R32 (Mk5)": "hatchback",
-  "Volkswagen:Golf MK1 GTI": "hatchback",
-  "Volkswagen:Scirocco R": "coupe",
-  "Volkswagen:Arteon R": "sedan",
-  // Subaru
-  "Subaru:WRX STI (VA)": "sedan",
-  "Subaru:WRX (VB)": "sedan",
-  "Subaru:Impreza WRX STI (GD)": "sedan",
-  "Subaru:22B STI": "sedan",
-  "Subaru:BRZ": "coupe",
-  "Subaru:SVX": "coupe",
-  // Peugeot
-  "Peugeot:208 GTI": "hatchback",
-  "Peugeot:308 GTI": "hatchback",
-  "Peugeot:205 GTI": "hatchback",
-  "Peugeot:RCZ R": "coupe",
-  // Mitsubishi
-  "Mitsubishi:Lancer Evolution X": "sedan",
-  "Mitsubishi:Lancer Evolution IX": "sedan",
-  "Mitsubishi:Lancer Evolution VI TME": "sedan",
-  "Mitsubishi:3000GT": "coupe",
-  "Mitsubishi:Eclipse GSX": "coupe",
-  "Mitsubishi:Pajero Evolution": "suv",
-  "Mitsubishi:Pajero SWB Gen 1": "suv",
-  "Mitsubishi:Pajero SWB Gen 2": "suv",
-  "Mitsubishi:Pajero SWB Gen 3": "suv",
-  "Mitsubishi:Pajero SWB Gen 4": "suv",
-  // MINI
-  "MINI:Cooper Coupé": "coupe",
-  // BYD
-  "BYD:Seal": "sedan",
-  "BYD:Han": "sedan",
-  "BYD:Yangwang U9": "coupe",
-  "BYD:Atto 3": "suv",
-  "BYD:Tang": "suv",
-  "BYD:Dolphin": "hatchback",
-  // ── High-volume daily / EV / Korean / JDM coverage (Task #369) ──────────
-  // BMW dailies
-  "BMW:3 Series": "sedan",
-  "BMW:5 Series": "sedan",
-  "BMW:X3": "suv",
-  "BMW:X5": "suv",
-  "BMW:1 Series": "hatchback",
-  // Mercedes dailies
-  "Mercedes-Benz:C-Class": "sedan",
-  "Mercedes-Benz:E-Class": "sedan",
-  "Mercedes-Benz:GLC": "suv",
-  "Mercedes-Benz:GLE": "suv",
-  "Mercedes-Benz:A-Class": "hatchback",
-  // Audi dailies
-  "Audi:A4": "sedan",
-  "Audi:A6": "sedan",
-  "Audi:Q5": "suv",
-  "Audi:Q7": "suv",
-  // Tesla mass-market EVs
-  "Tesla:Model 3": "sedan",
-  "Tesla:Model Y": "suv",
-  // Ford trucks / Bronco
-  "Ford:F-150": "truck",
-  "Ford:Ranger": "truck",
-  "Ford:Bronco": "suv",
-  "Ford:Maverick": "truck",
-  // Chevrolet trucks / SUVs
-  "Chevrolet:Silverado": "truck",
-  "Chevrolet:Tahoe": "suv",
-  // Dodge modern lineup
-  "Dodge:Charger": "sedan",
-  "Dodge:Challenger": "coupe",
-  "Dodge:Viper": "coupe",
-  "Dodge:Durango": "suv",
-  "Dodge:Hornet": "suv",
-  // Toyota dailies / trucks
-  "Toyota:Camry": "sedan",
-  "Toyota:Corolla": "sedan",
-  "Toyota:RAV4": "suv",
-  "Toyota:Highlander": "suv",
-  "Toyota:4Runner": "suv",
-  "Toyota:Hilux": "truck",
-  "Toyota:Tacoma": "truck",
-  "Toyota:Tundra": "truck",
-  "Toyota:Prius": "hatchback",
-  // Honda dailies
-  "Honda:Civic": "sedan",
-  "Honda:Accord": "sedan",
-  "Honda:CR-V": "suv",
-  "Honda:Fit": "hatchback",
-  "Honda:HR-V": "suv",
-  "Honda:Odyssey": "suv",
-  "Honda:Pilot": "suv",
-  "Honda:Ridgeline": "truck",
-  // Mazda
-  "Mazda:MX-5 Miata": "convertible",
-  "Mazda:CX-5": "suv",
-  "Mazda:Mazda 3": "hatchback",
-  // Subaru / Mitsubishi modern
-  "Mitsubishi:Outlander": "suv",
-  // Volkswagen modern
-  "Volkswagen:Tiguan": "suv",
-  "Volkswagen:Passat": "sedan",
-  // Korean — Hyundai
-  "Hyundai:Tucson": "suv",
-  "Hyundai:Santa Fe": "suv",
-  "Hyundai:Palisade": "suv",
-  "Hyundai:Elantra": "sedan",
-  "Hyundai:Sonata": "sedan",
-  "Hyundai:Kona": "suv",
-  "Hyundai:i30": "hatchback",
-  // Korean — Kia
-  "Kia:Sportage": "suv",
-  "Kia:Sorento": "suv",
-  "Kia:Telluride": "suv",
-  "Kia:K5": "sedan",
-  "Kia:Picanto": "hatchback",
-  // Land Rover / Jeep / Suzuki off-roaders
-  "Land Rover:Defender": "suv",
-  "Land Rover:Range Rover Sport": "suv",
-  "Land Rover:Discovery": "suv",
-  "Jeep:Wrangler": "suv",
-  "Jeep:Grand Cherokee": "suv",
-  "Jeep:Gladiator": "truck",
-  "Suzuki:Jimny": "suv",
-  "Suzuki:Swift": "hatchback",
-  // Volvo
-  "Volvo:XC60": "suv",
-  "Volvo:XC90": "suv",
-  "Volvo:V60": "wagon",
-  // MINI modern
-  "MINI:Cooper": "hatchback",
-  "MINI:Countryman": "suv",
-  // Ram
-  "Ram:1500": "truck",
-};
+// Curated body styles come from catalog.ts (getCuratedBodyStyles), the same table the
+// build form uses, so the menus and the server cannot disagree.
 
+// Keyword guesses for cars the catalog does not know.
 const MODEL_KEYWORD_BODY_STYLES: Array<[RegExp, BodyStyle]> = [
   [/\b(avant|touring|estate|wagon|kombi|sport\s*wagon|break)\b/i, "wagon"],
   [/\b(cabriolet|convertible|roadster|spider|spyder|targa|droptop|drop[-\s]?head)\b/i, "convertible"],
@@ -686,26 +319,8 @@ export function validateBodyStyle(s: unknown): BodyStyle | undefined {
   return VALID_BODY_STYLES.has(lower as BodyStyle) ? (lower as BodyStyle) : undefined;
 }
 
-// Multi-style curated models — mirrors vanguard MODEL_BODY_STYLE_OPTIONS.
-// Models not listed here that are in KNOWN_MODEL_BODY_STYLES are single-style
-// (only their curated style is valid). Models in neither (AI-found) accept any
-// canonical style.
-const MODEL_VALID_BODY_STYLES: Record<string, ReadonlyArray<BodyStyle>> = {
-  "Honda:Civic": ["sedan", "hatchback"],
-  "Dodge:Charger": ["sedan", "coupe"],
-  "Honda:Civic Type R (EP3)": ["hatchback"],
-  "Honda:Civic Type R (FD2)": ["sedan"],
-  "Honda:Civic Type R (FK2)": ["hatchback"],
-  "BMW:8 Series": ["coupe", "convertible"],
-  "BMW:M8": ["coupe", "convertible"],
-  "Ford:Mustang Dark Horse": ["coupe", "convertible"],
-  "Mercedes-Benz:SL 63 AMG": ["convertible"],
-  "Honda:S2000": ["convertible"],
-  "Mazda:MX-5 Miata": ["convertible"],
-};
-
-// Curated, hand-verified signature design cues keyed identically to
-// KNOWN_MODEL_BODY_STYLES. Each entry holds exactly 3 immutable cues — the
+// Curated, hand-verified signature design cues keyed "Make:Model" like
+// the catalog's body-style table. Each entry holds exactly 3 immutable cues — the
 // render critic's vehicle-accuracy check uses signatureDesignCues.slice(0, 3)
 // as ground truth, so substituting these eliminates the risk of a hallucinated
 // cue from the vehicle-expert call passing the accuracy gate.
@@ -1831,17 +1446,11 @@ export function getCuratedSignatureCuesForModel(make: string, model: string): re
   return KNOWN_MODEL_SIGNATURE_CUES[`${make}:${model}`] ?? null;
 }
 
-// Strict allowlist only for explicitly curated models (multi-style table or
-// the curated KNOWN_MODEL_BODY_STYLES table). Keyword-pattern matches do NOT
+// Strict allowlist only for curated catalog models. Keyword-pattern matches do NOT
 // count as curated — those are heuristics over AI-found vehicles and the user's
 // chosen style must win.
 export function getCuratedBodyStylesForModel(make: string, model: string): ReadonlyArray<BodyStyle> | null {
-  const key = `${make}:${model}`;
-  const multi = MODEL_VALID_BODY_STYLES[key];
-  if (multi) return multi;
-  const curated = KNOWN_MODEL_BODY_STYLES[key];
-  if (curated) return [curated];
-  return null;
+  return getCuratedBodyStyles(make, model);
 }
 
 export function resolveBodyStyle(input: unknown, make: string, model: string): BodyStyle {
@@ -1858,8 +1467,8 @@ export function resolveBodyStyle(input: unknown, make: string, model: string): B
 }
 
 export function inferBodyStyle(make: string, model: string): BodyStyle {
-  const key = `${make}:${model}`;
-  if (KNOWN_MODEL_BODY_STYLES[key]) return KNOWN_MODEL_BODY_STYLES[key];
+  const curated = getCuratedBodyStyles(make, model);
+  if (curated) return curated[0]!;
 
   const combined = `${model}`;
   for (const [pattern, style] of MODEL_KEYWORD_BODY_STYLES) {

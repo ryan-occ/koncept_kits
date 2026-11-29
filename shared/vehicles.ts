@@ -8,7 +8,8 @@
  *   Profiles are researched by AI, and only feed drawings once the user has
  *   verified them.
  */
-import { z } from "zod";
+import type { z } from "zod";
+import type { VehicleProfileEditSchema, VehicleRefSchema } from "./schemas";
 import { CAR_DB } from "./catalog";
 
 export const VEHICLE_PHOTO_VIEWS = ["side", "front", "rear", "three-quarter"] as const;
@@ -66,21 +67,8 @@ export interface VehicleCatalogDto {
   sync: VehicleSyncDto;
 }
 
-const name = (max: number) => z.string().trim().min(1).max(max);
-const year = z.number().int().min(1900).max(2100);
-const mm = z.number().int().min(500).max(20_000).nullable();
-
-export const VehicleRefSchema = z.object({ make: name(60), model: name(80), year }).strict();
+// Request schemas live in schemas.ts so the browser bundle does not include zod.
 export type VehicleRef = z.infer<typeof VehicleRefSchema>;
-
-export const VehicleProfileEditSchema = z.object({
-  yearFrom: year,
-  yearTo: year,
-  generation: z.string().trim().max(80).nullable(),
-  dimensions: z.object({ lengthMm: mm, widthMm: mm, heightMm: mm, wheelbaseMm: mm }).strict(),
-  signatureCues: z.array(z.string().trim().min(1).max(200)).max(8),
-  faceliftNotes: z.string().trim().max(1000).nullable(),
-}).strict().refine(p => p.yearFrom <= p.yearTo, { message: "Year from must not be after year to.", path: ["yearTo"] });
 export type VehicleProfileEdit = z.infer<typeof VehicleProfileEditSchema>;
 
 /** Built-in catalog plus library additions, years sorted and de-duplicated. */

@@ -457,3 +457,42 @@ describe("drawing-first workflow", () => {
     expect(res.body.code).toBe("INVALID");
   });
 });
+
+describe("build list and copies", () => {
+  it("duplicates a build's settings into a new build without its drawings", async () => {
+    const { app, studio } = setup();
+    const build = await createBuild(app);
+    await drawAndWait(app, studio, build.id);
+    const res = await request(app).post(`/api/builds/${build.id}/duplicate`);
+    expect(res.status).toBe(201);
+    expect(res.body.id).not.toBe(build.id);
+    expect(res.body.name).toBe(`${build.name} (copy)`);
+    expect(res.body.config).toEqual(build.config);
+    expect(res.body.drawingSet).toBeNull();
+    expect((await request(app).post("/api/builds/9999/duplicate")).status).toBe(404);
+  });
+
+  it("serves small thumbnails for the build list", async () => {
+    const { PNG } = await import("pngjs");
+    const big = new PNG({ width: 1536, height: 1024 });
+    for (let i = 0; i < big.data.length; i += 4) { big.data[i] = (i * 13) % 256; big.data[i + 1] = (i * 7) % 256; big.data[i + 2] = 90; big.data[i + 3] = 255; }
+    const png = PNG.sync.write(big);
+    const ai: AiProvider = {
+      mode: "mock",
+      async image() { return { data: png, mime: "image/png", inputTokens: 1, outputTokens: 1 }; },
+      async json() { return { value: {}, inputTokens: 0, outputTokens: 0 }; },
+    };
+    const studio = new Studio(new MemoryStore(), ai, { dailyImageLimit: 100 });
+    const app = express().use("/api", apiRouter(studio));
+    const build = await createBuild(app);
+    await drawAndWait(app, studio, build.id);
+    const [summary] = (await request(app).get("/api/builds")).body as Array<{ thumbnailUrl: string }>;
+    expect(summary!.thumbnailUrl).toContain("thumb=1");
+    const thumb = await request(app).get(summary!.thumbnailUrl).buffer(true).parse((r, cb) => {
+      const chunks: Buffer[] = []; r.on("data", (c: Buffer) => chunks.push(c)); r.on("end", () => cb(null, Buffer.concat(chunks)));
+    });
+    expect(thumb.headers["content-type"]).toBe("image/png");
+    expect(PNG.sync.read(thumb.body as Buffer).width).toBeLessThanOrEqual(192);
+    expect((thumb.body as Buffer).length).toBeLessThan(png.length / 10);
+  });
+});

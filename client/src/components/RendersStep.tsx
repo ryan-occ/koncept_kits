@@ -44,7 +44,7 @@ export function RendersStep({ build, onRender, onNext }: {
                   <span className="placeholder"><span className="spinner" /> Rendering…</span>
                 ) : render ? (
                   <a href={render.url} target="_blank" rel="noreferrer" title="Open full size">
-                    <img src={render.url} alt={`${RENDER_ANGLE_LABELS[angle]} render`} />
+                    <img src={render.url} alt={`${RENDER_ANGLE_LABELS[angle]} render`} loading="lazy" decoding="async" />
                   </a>
                 ) : (
                   <span className="placeholder">Not rendered</span>

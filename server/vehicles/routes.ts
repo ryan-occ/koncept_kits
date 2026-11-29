@@ -2,7 +2,8 @@
 import express, { type NextFunction, type Request, type Response } from "express";
 import { z } from "zod";
 import { StudioError } from "../studio";
-import { VEHICLE_PHOTO_VIEWS, VehicleProfileEditSchema, VehicleRefSchema } from "../../shared/vehicles";
+import { VEHICLE_PHOTO_VIEWS } from "../../shared/vehicles";
+import { VehicleProfileEditSchema, VehicleRefSchema } from "../../shared/schemas";
 import type { VehicleLibrary } from "./library";
 
 const PHOTO_TYPES = ["image/png", "image/jpeg", "image/webp"];

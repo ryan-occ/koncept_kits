@@ -1,4 +1,5 @@
-import { z } from "zod";
+import type { z } from "zod";
+import type { BuildConfigSchema } from "./schemas";
 import { getHondaFactoryVariant } from "./catalog";
 
 /** Kit part IDs share the finish contract of the ported car-rules module. */
@@ -58,62 +59,16 @@ export const RENDER_ANGLE_LABELS: Record<RenderAngle, string> = {
   "front-elevation": "Front elevation",
 };
 
-const VEHICLE_CATEGORIES = [
+export const VEHICLE_CATEGORIES = [
   "sports-coupe", "hypercar", "suv", "muscle", "sedan", "grand-tourer",
   "wagon", "classic", "pickup", "hatchback", "crossover", "minivan",
 ] as const;
-const BODY_STYLES = ["sedan", "hatchback", "coupe", "convertible", "wagon", "suv", "truck"] as const;
-const REAR_AERO = ["gt-wing", "duck-tail", "boot-lip", "roofline-lip", "deck-lid-lip", "bed-rail-spoiler", "none"] as const;
-const WING_MOUNTINGS = ["swan-neck", "pedestal", "trunk-mount"] as const;
+export const BODY_STYLES = ["sedan", "hatchback", "coupe", "convertible", "wagon", "suv", "truck"] as const;
+export const REAR_AERO = ["gt-wing", "duck-tail", "boot-lip", "roofline-lip", "deck-lid-lip", "bed-rail-spoiler", "none"] as const;
+export const WING_MOUNTINGS = ["swan-neck", "pedestal", "trunk-mount"] as const;
 
-const hex = z.string().regex(/^#[0-9a-fA-F]{6}$/);
-
-export const PartConfigSchema = z.object({
-  included: z.boolean(),
-  finish: z.enum(["carbon", "body"]),
-}).strict();
-
-const BuildConfigBaseSchema = z.object({
-  year: z.number().int().min(1900).max(2100),
-  make: z.string().min(1).max(60),
-  model: z.string().min(1).max(80),
-  trim: z.string().min(1).max(40).optional(),
-  category: z.enum(VEHICLE_CATEGORIES),
-  bodyStyle: z.enum(BODY_STYLES),
-  kitStyleId: z.string().min(1).max(60),
-  kitStyleLabel: z.string().min(1).max(80),
-  parts: z.object(Object.fromEntries(PART_IDS.map(id => [id, PartConfigSchema])) as Record<PartId, typeof PartConfigSchema>).strict(),
-  carbonMaterialId: z.string().min(1).max(40),
-  paint: z.object({
-    name: z.string().min(1).max(80),
-    hex,
-    hex2: hex.optional(),
-    shiftLabel: z.string().max(40).optional(),
-    /** Finish from the Koncept Paint library, e.g. "gloss clear, fine metallic flake (85%)". */
-    finish: z.string().trim().min(1).max(300).optional(),
-  }).strict(),
-  rim: z.object({
-    styleId: z.string().min(1).max(40),
-    styleName: z.string().min(1).max(60),
-    size: z.string().min(1).max(10),
-    colorName: z.string().min(1).max(40),
-    colorHex: hex,
-  }).strict(),
-  wideBody: z.boolean(),
-  rearAero: z.enum(REAR_AERO),
-  wingMounting: z.enum(WING_MOUNTINGS).optional(),
-}).strict();
-
-export const BuildConfigSchema = BuildConfigBaseSchema.superRefine((config, ctx) => {
-  if (config.trim && !getHondaFactoryVariant(config.make, config.model, config.year, config.trim)) {
-    ctx.addIssue({
-      code: "custom",
-      path: ["trim"],
-      message: "This factory variant is not available for the selected vehicle and year.",
-    });
-  }
-});
-
+// The zod schemas live in schemas.ts (server-side validation); importing them only as types
+// keeps zod out of the browser bundle.
 export type BuildConfig = z.infer<typeof BuildConfigSchema>;
 export type RearAero = BuildConfig["rearAero"];
 
