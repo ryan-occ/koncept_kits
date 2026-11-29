@@ -25,6 +25,10 @@ import { vehicleName } from "../domain/prompts";
 import SVGtoPDF from "svg-to-pdfkit";
 import { INDICATIVE_HOLES_NOTE } from "./part-sheet";
 import { fabricationGuide, fabricationGuidePdf, fabricationGuideText } from "./fabrication-guide";
+import { linkSvgImage, shrinkPng } from "./images";
+
+/** Previews inside the PDFs; the full-size images are separate files in the ZIP. */
+const PDF_PREVIEW_WIDTH = 800;
 
 export interface ExportInput {
   buildId: number;
@@ -98,8 +102,10 @@ async function specSheetPdf(input: ExportInput): Promise<Buffer> {
     doc.image(image.data, { fit: [515, 230], align: "center" });
     doc.moveDown(0.6);
   };
-  embed(input.drawings.find(d => d.view === "side"), "Approved side elevation");
-  embed(input.renders.find(r => r.angle === "front-three-quarter") ?? input.renders[0], "Render");
+  const side = input.drawings.find(d => d.view === "side");
+  embed(side && shrinkPng(side, { maxWidth: PDF_PREVIEW_WIDTH, gray: true }), "Approved side elevation");
+  const hero = input.renders.find(r => r.angle === "front-three-quarter") ?? input.renders[0];
+  embed(hero && shrinkPng(hero, { maxWidth: PDF_PREVIEW_WIDTH }), "Render");
 
   const rows: Array<[string, string]> = [
     ["Vehicle", `${vehicleName(c)} (${c.bodyStyle}, ${c.category})`],
@@ -164,19 +170,26 @@ export async function buildExportZip(input: ExportInput): Promise<Buffer> {
   zip.file("SPEC_SHEET.pdf", await specSheetPdf(input));
   const guide = fabricationGuide({
     ...input,
-    partDrawings: Object.fromEntries(input.partSheets.map(sheet => [sheet.partId, sheet.drawing])),
+    partDrawings: Object.fromEntries(input.partSheets.map(sheet => [sheet.partId, shrinkPng(sheet.drawing, { maxWidth: PDF_PREVIEW_WIDTH, gray: true })])),
   });
   zip.file("FABRICATION_GUIDE.pdf", await fabricationGuidePdf(guide));
   zip.file("FABRICATION_GUIDE.txt", fabricationGuideText(guide));
 
-  for (const d of input.drawings) zip.file(`drawings/${d.view}-r${d.revision}.${ext(d.mime)}`, d.data);
+  // Line drawings are black and white, so greyscale keeps them intact at a fraction of the size.
+  for (const d of input.drawings) {
+    const gray = shrinkPng(d, { gray: true });
+    zip.file(`drawings/${d.view}-r${d.revision}.${ext(gray.mime)}`, gray.data);
+  }
   for (const r of input.renders) zip.file(`renders/${r.angle}.${ext(r.mime)}`, r.data);
 
   if (input.partSheets.length) {
     zip.file("parts/KIT_PART_SHEETS.pdf", await partSheetsPdf(input));
     for (const sheet of input.partSheets) {
-      zip.file(`parts/${sheet.partId}-sheet.svg`, sheet.svg);
-      zip.file(`parts/${sheet.partId}-drawing.${ext(sheet.drawing.mime)}`, sheet.drawing.data);
+      const drawing = shrinkPng(sheet.drawing, { gray: true });
+      const file = `${sheet.partId}-drawing.${ext(drawing.mime)}`;
+      // The SVG links to the drawing beside it rather than carrying its own copy.
+      zip.file(`parts/${sheet.partId}-sheet.svg`, linkSvgImage(sheet.svg, file));
+      zip.file(`parts/${file}`, drawing.data);
     }
   }
   return zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });

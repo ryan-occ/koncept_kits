@@ -441,6 +441,10 @@ describe("drawing-first workflow", () => {
       "drawings/side-r1.png", "drawings/top-r1.png", "renders/front-three-quarter.svg",
       "parts/KIT_PART_SHEETS.pdf", "parts/front-sheet.svg", "parts/front-drawing.png", "parts/hood-sheet.svg",
     ]) expect(names).toContain(expected);
+    // Part sheets link to the drawing beside them instead of embedding a second copy.
+    const sheet = await zip.file("parts/front-sheet.svg")!.async("string");
+    expect(sheet).toContain('href="front-drawing.png"');
+    expect(sheet).not.toContain("data:image");
     const specs = JSON.parse(await zip.file("PART_SPECS.json")!.async("string"));
     expect(specs.source).toBe("estimate");
     expect(specs.parts.map((p: { partId: string }) => p.partId)).toEqual(["front", "sides", "rear", "wing", "hood"]);
