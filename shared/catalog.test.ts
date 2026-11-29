@@ -77,3 +77,13 @@ describe("Jetour", () => {
     expect(VEHICLE_MODEL_ALIASES.Jetour!.T2).toContain("Traveller");
   });
 });
+
+describe("Golf GTI generations", () => {
+  it("offers 2013 as both the outgoing Mk6 and the new Mk7, as hatchbacks", () => {
+    expect(CAR_DB.Volkswagen!["Golf GTI (Mk6)"]).toContain(2013);
+    expect(CAR_DB.Volkswagen!["Golf GTI (Mk7)"]).toContain(2013);
+    expect(getBodyStyleChoices("Volkswagen", "Golf GTI (Mk7)").default).toBe("hatchback");
+    expect(getCuratedBodyStylesForModel("Volkswagen", "Golf GTI (Mk6)")).toEqual(["hatchback"]);
+    expect(getCuratedSignatureCuesForModel("Volkswagen", "Golf GTI (Mk7)")?.length).toBe(3);
+  });
+});
