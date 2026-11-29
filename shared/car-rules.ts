@@ -531,6 +531,8 @@ const KNOWN_MODEL_BODY_STYLES: Record<string, BodyStyle> = {
   // Volkswagen
   "Volkswagen:Golf R (Mk8)": "hatchback",
   "Volkswagen:Golf GTI (Mk8)": "hatchback",
+  "Volkswagen:Golf GTI (Mk7)": "hatchback",
+  "Volkswagen:Golf GTI (Mk6)": "hatchback",
   "Volkswagen:Golf R32 (Mk5)": "hatchback",
   "Volkswagen:Golf MK1 GTI": "hatchback",
   "Volkswagen:Scirocco R": "coupe",
@@ -1359,6 +1361,16 @@ const KNOWN_MODEL_SIGNATURE_CUES: Record<string, readonly [string, string, strin
     "compact 5-door hatchback silhouette with a red grille-frame stripe",
     "wide low honeycomb front grille with red accent bar between the headlights",
     "twin centred exhaust outlets and red GTI badging",
+  ],
+  "Volkswagen:Golf GTI (Mk7)": [
+    "Mk7 hatchback silhouette with a long flat roof, sharp shoulder crease and short rear overhang",
+    "thin red pinstripe across the honeycomb upper grille that continues into the slim headlight units",
+    "twin exhaust tips, one at each corner of the rear diffuser, and red GTI badging",
+  ],
+  "Volkswagen:Golf GTI (Mk6)": [
+    "Mk6 hatchback silhouette with a rounded roofline and a broad, upright tailgate",
+    "slim black honeycomb upper grille with a thin red pinstripe and a large honeycomb lower intake",
+    "dark-tinted tail lamps and twin exhaust tips exiting together on the left of the rear bumper",
   ],
   "Volkswagen:Golf R32 (Mk5)": [
     "Mk5 5-door hatchback silhouette with blistered front fender flares",

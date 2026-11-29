@@ -54,7 +54,7 @@ export const CAR_DB: Record<string, Record<string, number[]>> = {
     "Ridgeline": [...yearsBetween(2006, 2014), ...yearsBetween(2017, 2026)],
     "S2000": [1999,2000,2001,2002,2003,2004,2005,2006,2007,2008,2009],
   },
-  Volkswagen: { "Golf R (Mk8)": [2022,2023,2024,2025], "Golf GTI (Mk8)": [2022,2023,2024,2025], "Scirocco R": [2010,2011,2012,2013,2014,2015,2016,2017], "Arteon R": [2022,2023,2024], "Golf R32 (Mk5)": [2006,2007,2008], "Golf MK1 GTI": [1976,1977,1978,1979,1980,1981,1982,1983], "Tiguan": [2018,2019,2020,2021,2022,2023,2024,2025], "Passat": [2020,2021,2022,2023,2024], "Passat Variant": [2020,2021,2022,2023,2024], "Polo": [2018,2019,2020,2021,2022,2023,2024,2025], "T-Roc": [2018,2019,2020,2021,2022,2023,2024,2025], "Touareg": [2019,2020,2021,2022,2023,2024,2025], "Amarok": [2023,2024,2025], "Multivan": [2022,2023,2024,2025] },
+  Volkswagen: { "Golf R (Mk8)": [2022,2023,2024,2025], "Golf GTI (Mk8)": [2022,2023,2024,2025], "Golf GTI (Mk7)": yearsBetween(2013, 2021), "Golf GTI (Mk6)": yearsBetween(2009, 2014), "Scirocco R": [2010,2011,2012,2013,2014,2015,2016,2017], "Arteon R": [2022,2023,2024], "Golf R32 (Mk5)": [2006,2007,2008], "Golf MK1 GTI": [1976,1977,1978,1979,1980,1981,1982,1983], "Tiguan": [2018,2019,2020,2021,2022,2023,2024,2025], "Passat": [2020,2021,2022,2023,2024], "Passat Variant": [2020,2021,2022,2023,2024], "Polo": [2018,2019,2020,2021,2022,2023,2024,2025], "T-Roc": [2018,2019,2020,2021,2022,2023,2024,2025], "Touareg": [2019,2020,2021,2022,2023,2024,2025], "Amarok": [2023,2024,2025], "Multivan": [2022,2023,2024,2025] },
   Subaru: { "WRX STI (VA)": [2018,2019,2020,2021], "WRX (VB)": [2022,2023,2024,2025], "BRZ": [2022,2023,2024,2025], "Impreza WRX STI (GD)": [2002,2003,2004,2005,2006,2007], "22B STI": [1998], "SVX": [1991,1992,1993,1994,1995,1996,1997] },
   Peugeot: { "208 GTI": [2013,2014,2015,2016,2017,2018,2019], "308 GTI": [2015,2016,2017,2018,2019,2020,2021], "RCZ R": [2013,2014,2015], "205 GTI": [1984,1985,1986,1987,1988,1989,1990,1991,1992,1993,1994], "3008": [2017,2018,2019,2020,2021,2022,2023,2024], "5008": [2017,2018,2019,2020,2021,2022,2023,2024], "2008": [2020,2021,2022,2023,2024,2025] },
   Mitsubishi: { "Lancer Evolution X": [2008,2009,2010,2011,2012,2013,2014,2015,2016], "Lancer Evolution IX": [2005,2006,2007], "Lancer Evolution VI TME": [1999,2000,2001], "3000GT": [1990,1991,1992,1993,1994,1995,1996,1997,1998,1999,2000], "Eclipse GSX": [1995,1996,1997,1998,1999], "Pajero Evolution": [1997,1998,1999], "Pajero SWB Gen 1": [1982,1983,1984,1985,1986,1987,1988,1989,1990,1991], "Pajero SWB Gen 2": [1991,1992,1993,1994,1995,1996,1997,1998,1999], "Pajero SWB Gen 3": [1999,2000,2001,2002,2003,2004,2005,2006], "Pajero SWB Gen 4": [2006,2007,2008,2009,2010,2011,2012,2013,2014,2015,2016,2017,2018,2019,2020,2021], "Outlander": [2022,2023,2024,2025], "ASX": [2020,2021,2022,2023,2024,2025], "L200": [2019,2020,2021,2022,2023,2024,2025] },
@@ -171,6 +171,8 @@ export const VEHICLE_MODEL_ALIASES: Readonly<
   Volkswagen: {
     "Golf R (Mk8)": ["Golf R", "Mk8 Golf R"],
     "Golf GTI (Mk8)": ["Golf GTI", "Mk8 GTI"],
+    "Golf GTI (Mk7)": ["Mk7 GTI", "GTI Mk7", "Mk7.5 GTI"],
+    "Golf GTI (Mk6)": ["Mk6 GTI", "GTI Mk6"],
   },
   Jetour: {
     T2: ["Traveller", "Traveler"],
@@ -589,6 +591,8 @@ const MODEL_CATEGORY_MAP: Record<string, VehicleCategory> = {
   // Volkswagen
   "Golf R (Mk8)": "sports-coupe",
   "Golf GTI (Mk8)": "sports-coupe",
+  "Golf GTI (Mk7)": "sports-coupe",
+  "Golf GTI (Mk6)": "sports-coupe",
   "Scirocco R": "sports-coupe",
   "Arteon R": "sedan",
   "Golf R32 (Mk5)": "classic",
@@ -1069,6 +1073,7 @@ const CURATED_MODEL_BODY_STYLE: Record<string, BodyStyle> = {
   "Honda:CR-Z": "coupe", "Honda:Insight": "sedan", "Honda:Element": "suv",
   "Honda:Crosstour": "wagon", "Honda:Passport": "suv",
   "Volkswagen:Golf R (Mk8)": "hatchback", "Volkswagen:Golf GTI (Mk8)": "hatchback",
+  "Volkswagen:Golf GTI (Mk7)": "hatchback", "Volkswagen:Golf GTI (Mk6)": "hatchback",
   "Volkswagen:Golf R32 (Mk5)": "hatchback", "Volkswagen:Golf MK1 GTI": "hatchback",
   "Volkswagen:Scirocco R": "coupe", "Volkswagen:Arteon R": "sedan",
   "Subaru:WRX STI (VA)": "sedan", "Subaru:WRX (VB)": "sedan",
