@@ -5,8 +5,8 @@
  *                     ▲                                    │
  *                     └──────────── reopen ◄───────────────┘
  *
- * Generation runs as an in-process background job per build (single user), and
- * the client polls the build to show per-view / per-angle progress.
+ * Generation executes in-process; the latest job snapshot is stored with the build.
+ * Durable execution leases and restart recovery are separate follow-up phases.
  */
 import { AiError, type AiProvider, type Img } from "./ai";
 import { env } from "./env";
@@ -34,7 +34,9 @@ export class StudioError extends Error {
 }
 
 interface Job extends JobDto {
+  buildId: number;
   promise: Promise<void>;
+  writes: Promise<void>;
 }
 
 function startOfUtcDay(now = new Date()): Date {
@@ -95,7 +97,7 @@ export class Studio {
     const signature = configSignature(build.config);
     const drawings = set ? await this.store.listDrawings(set.id) : [];
     const renders = set ? await this.store.latestRenders(id, set.id) : [];
-    const job = this.jobs.get(id);
+    const job = await this.store.getJob(id);
     const specs = await this.currentSpecs(build);
     return {
       id: build.id,
@@ -159,13 +161,13 @@ export class Studio {
   }
 
   async updateBuild(id: number, patch: { name?: string; config?: BuildConfig }) {
-    this.assertIdle(id);
+    await this.assertIdle(id);
     if (!(await this.store.updateBuild(id, patch))) throw new StudioError("Build not found.", 404, "NOT_FOUND");
     return this.getBuild(id);
   }
 
   async deleteBuild(id: number) {
-    this.assertIdle(id);
+    await this.assertIdle(id);
     if (!(await this.store.deleteBuild(id))) throw new StudioError("Build not found.", 404, "NOT_FOUND");
     this.jobs.delete(id);
   }
@@ -178,11 +180,11 @@ export class Studio {
    */
   async generateDrawings(id: number): Promise<BuildDto> {
     const build = await this.requireBuild(id);
-    this.assertIdle(id);
+    await this.assertIdle(id);
     const parts = includedParts(build.config);
     await this.assertBudget(DRAWING_VIEWS.length + parts.length);
     const set = await this.store.createDrawingSet(id, configSignature(build.config));
-    this.startJob(id, "drawings", [...DRAWING_VIEWS, ...parts.map(partKey)], async () => {
+    await this.startJob(id, "drawings", [...DRAWING_VIEWS, ...parts.map(partKey)], async () => {
       await this.drawViews(build, set, [...DRAWING_VIEWS], null);
       await this.drawParts(build, set, parts, null);
     });
@@ -191,7 +193,7 @@ export class Studio {
 
   async redraw(id: number, keys: DrawingKey[], notes: string): Promise<BuildDto> {
     const build = await this.requireBuild(id);
-    this.assertIdle(id);
+    await this.assertIdle(id);
     const set = await this.requireSet(id);
     if (set.status === "approved") throw new StudioError("Reopen the approved drawings before redrawing.", 409, "DRAWINGS_APPROVED");
     if (set.configSignature !== configSignature(build.config)) {
@@ -202,7 +204,7 @@ export class Studio {
     if (views.length + parts.length === 0) throw new StudioError("Pick at least one drawing to redraw.", 400, "NO_VIEWS");
     await this.assertBudget(views.length + parts.length);
     await this.store.updateDrawingSet(set.id, { notes });
-    this.startJob(id, "redraw", [...views, ...parts.map(partKey)], async () => {
+    await this.startJob(id, "redraw", [...views, ...parts.map(partKey)], async () => {
       if (views.length) await this.drawViews(build, set, views, notes);
       if (parts.length) await this.drawParts(build, set, parts, notes);
     });
@@ -211,7 +213,7 @@ export class Studio {
 
   async approve(id: number): Promise<BuildDto> {
     const build = await this.requireBuild(id);
-    this.assertIdle(id);
+    await this.assertIdle(id);
     const set = await this.requireSet(id);
     if (set.configSignature !== configSignature(build.config)) {
       throw new StudioError("The build changed since these drawings were made. Generate new drawings first.", 409, "DRAWINGS_STALE");
@@ -227,7 +229,7 @@ export class Studio {
   }
 
   async reopen(id: number): Promise<BuildDto> {
-    this.assertIdle(id);
+    await this.assertIdle(id);
     const set = await this.requireSet(id);
     await this.store.updateDrawingSet(set.id, { status: "draft" });
     return this.getBuild(id);
@@ -260,7 +262,7 @@ export class Studio {
       await this.runItem(job, "side", () => drawOne("side"));
       if (job.failed.some(f => f.item === "side") && !(await loadSide())) {
         // Without a side anchor the other views would drift; stop and let the user retry.
-        for (const view of ordered.slice(1)) this.finishItem(job, view, "Skipped because the side view failed.");
+        for (const view of ordered.slice(1)) await this.finishItem(job, view, "Skipped because the side view failed.");
         return;
       }
     }
@@ -280,7 +282,7 @@ export class Studio {
         const key = partKey(partId);
         const carView = await this.store.getDrawing(set.id, PART_SHEET_VIEWS[partId].view);
         if (!carView) {
-          this.finishItem(job, key, `Skipped because the ${DRAWING_VIEW_LABELS[PART_SHEET_VIEWS[partId].view].toLowerCase()} is missing.`);
+          await this.finishItem(job, key, `Skipped because the ${DRAWING_VIEW_LABELS[PART_SHEET_VIEWS[partId].view].toLowerCase()} is missing.`);
           continue;
         }
         await this.runItem(job, key, async () => {
@@ -349,7 +351,7 @@ export class Studio {
 
   async render(id: number, angles: RenderAngle[]): Promise<BuildDto> {
     const build = await this.requireBuild(id);
-    this.assertIdle(id);
+    await this.assertIdle(id);
     const set = await this.requireSet(id);
     if (set.status !== "approved") throw new StudioError("Approve the drawings before rendering.", 409, "DRAWINGS_NOT_APPROVED");
     if (set.configSignature !== configSignature(build.config)) {
@@ -367,7 +369,7 @@ export class Studio {
       ? (await this.store.latestRenders(id, set.id, true)).filter(r => r.createdAt >= approvedAt && !unique.includes(r.angle))
       : [];
     const finished: FinishReference[] = kept.map(r => ({ angle: r.angle, data: r.data, mime: r.mime }));
-    this.startJob(id, "renders", unique, async () => {
+    await this.startJob(id, "renders", unique, async () => {
       const job = this.jobs.get(id)!;
       // Straight-on views are made from a drawing in place, so they come out most faithful;
       // they go first and the 3/4 angles then match their paint and materials.
@@ -404,7 +406,7 @@ export class Studio {
 
   async exportBuild(id: number): Promise<{ filename: string; zip: Buffer }> {
     const build = await this.requireBuild(id);
-    this.assertIdle(id);
+    await this.assertIdle(id);
     const set = await this.requireSet(id);
     const signature = configSignature(build.config);
     if (set.status !== "approved" || !set.approvedAt) {
@@ -443,34 +445,73 @@ export class Studio {
     await this.jobs.get(id)?.promise;
   }
 
-  private startJob(id: number, kind: JobDto["kind"], items: string[], run: () => Promise<void>) {
-    const job: Job = { kind, pending: [...items], failed: [], startedAt: new Date().toISOString(), done: false, promise: Promise.resolve() };
+  private async startJob(id: number, kind: JobDto["kind"], items: string[], run: () => Promise<void>) {
+    // This local guard is not a distributed execution lease. Phase 02B adds atomic locking.
+    const active = this.jobs.get(id);
+    if (active && !active.done) throw new StudioError("Generation is still running for this build.", 409, "JOB_RUNNING");
+    const job: Job = {
+      buildId: id, kind, pending: [...items], failed: [], startedAt: new Date().toISOString(),
+      done: false, promise: Promise.resolve(), writes: Promise.resolve(),
+    };
     this.jobs.set(id, job);
-    job.promise = run()
-      .catch(error => {
-        for (const item of [...job.pending]) this.finishItem(job, item, message(error));
+    try {
+      // Persist before initiating any AI work or acknowledging the request.
+      await this.persistJob(job);
+    } catch (error) {
+      this.jobs.delete(id);
+      throw error;
+    }
+    job.promise = Promise.resolve().then(run)
+      .catch(async error => {
+        for (const item of [...job.pending]) await this.finishItem(job, item, message(error));
       })
-      .finally(() => { job.done = true; });
+      .then(async () => {
+        // Never publish a completed state until all earlier snapshots are durable.
+        await job.writes;
+        job.done = true;
+        try { await this.persistJob(job); }
+        catch (error) { job.done = false; throw error; }
+      })
+      .catch(error => {
+        // Keep the last durable state visible; do not silently retry paid work.
+        console.error("[studio] unable to persist generation progress:", message(error));
+      });
+  }
+
+  private persistJob(job: Job): Promise<void> {
+    const snapshot: JobDto = {
+      kind: job.kind, pending: [...job.pending], failed: job.failed.map(f => ({ ...f })),
+      startedAt: job.startedAt, done: job.done,
+    };
+    // Snapshot at mutation time, serialize writes so parallel workers cannot regress progress.
+    job.writes = job.writes.then(() => this.store.saveJob(job.buildId, snapshot));
+    return job.writes;
   }
 
   private async runItem(job: Job, item: string, work: () => Promise<void>) {
+    let failure: string | null = null;
     try {
       await work();
-      this.finishItem(job, item, null);
     } catch (error) {
-      console.error(`[studio] ${job.kind} ${item} failed:`, message(error));
-      this.finishItem(job, item, message(error));
+      failure = message(error);
+      console.error(`[studio] ${job.kind} ${item} failed:`, failure);
     }
+    await this.finishItem(job, item, failure);
   }
 
-  private finishItem(job: Job, item: string, error: string | null) {
+  private async finishItem(job: Job, item: string, error: string | null) {
+    if (!job.pending.includes(item)) return;
     job.pending = job.pending.filter(p => p !== item);
     if (error) job.failed.push({ item, error });
+    await this.persistJob(job);
   }
 
-  private assertIdle(id: number) {
-    const job = this.jobs.get(id);
-    if (job && !job.done) throw new StudioError("Generation is still running for this build.", 409, "JOB_RUNNING");
+  private async assertIdle(id: number) {
+    const local = this.jobs.get(id);
+    const stored = await this.store.getJob(id);
+    if ((local && !local.done) || (stored && !stored.done)) {
+      throw new StudioError("Generation is still running for this build.", 409, "JOB_RUNNING");
+    }
   }
 
   private async assertBudget(images: number) {
