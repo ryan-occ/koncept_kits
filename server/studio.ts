@@ -6,11 +6,12 @@
  *                     └──────────── reopen ◄───────────────┘
  *
  * Generation executes in-process; the latest job snapshot is stored with the build.
- * Durable execution leases and restart recovery are separate follow-up phases.
+ * Atomic admission and owner fencing protect generation; restart recovery is a separate phase.
  */
 import { AiError, type AiProvider, type Img } from "./ai";
 import { env } from "./env";
-import type { Store, BuildRow, DrawingSetRow, PartSpecCache } from "./store";
+import { randomUUID } from "node:crypto";
+import { BuildLockBusyError, type Store, type BuildRow, type DrawingSetRow, type PartSpecCache } from "./store";
 import type { VehicleLibrary } from "./vehicles/library";
 import { configSignature } from "./domain/signature";
 import {
@@ -35,6 +36,7 @@ export class StudioError extends Error {
 
 interface Job extends JobDto {
   buildId: number;
+  owner: string;
   promise: Promise<void>;
   writes: Promise<void>;
 }
@@ -161,15 +163,19 @@ export class Studio {
   }
 
   async updateBuild(id: number, patch: { name?: string; config?: BuildConfig }) {
-    await this.assertIdle(id);
-    if (!(await this.store.updateBuild(id, patch))) throw new StudioError("Build not found.", 404, "NOT_FOUND");
-    return this.getBuild(id);
+    return this.withBuildLock(id, async () => {
+      await this.assertIdle(id);
+      if (!(await this.store.updateBuild(id, patch))) throw new StudioError("Build not found.", 404, "NOT_FOUND");
+      return this.getBuild(id);
+    });
   }
 
   async deleteBuild(id: number) {
-    await this.assertIdle(id);
-    if (!(await this.store.deleteBuild(id))) throw new StudioError("Build not found.", 404, "NOT_FOUND");
-    this.jobs.delete(id);
+    return this.withBuildLock(id, async () => {
+      await this.assertIdle(id);
+      if (!(await this.store.deleteBuild(id))) throw new StudioError("Build not found.", 404, "NOT_FOUND");
+      this.jobs.delete(id);
+    });
   }
 
   // ─── Drawings ─────────────────────────────────────────────────────────────
@@ -179,60 +185,67 @@ export class Studio {
    * close-up per included kit part. Replaces any previous set and its renders.
    */
   async generateDrawings(id: number): Promise<BuildDto> {
-    const build = await this.requireBuild(id);
-    await this.assertIdle(id);
-    const parts = includedParts(build.config);
-    await this.assertBudget(DRAWING_VIEWS.length + parts.length);
-    const set = await this.store.createDrawingSet(id, configSignature(build.config));
-    await this.startJob(id, "drawings", [...DRAWING_VIEWS, ...parts.map(partKey)], async () => {
-      await this.drawViews(build, set, [...DRAWING_VIEWS], null);
-      await this.drawParts(build, set, parts, null);
+    return this.withBuildLock(id, async () => {
+      const build = await this.requireBuild(id);
+      await this.assertIdle(id);
+      const parts = includedParts(build.config);
+      await this.assertBudget(DRAWING_VIEWS.length + parts.length);
+      let set: DrawingSetRow;
+      await this.startJob(id, "drawings", [...DRAWING_VIEWS, ...parts.map(partKey)], async () => {
+        await this.drawViews(build, set, [...DRAWING_VIEWS], null);
+        await this.drawParts(build, set, parts, null);
+      }, async () => { set = await this.store.createDrawingSet(id, configSignature(build.config)); });
+      return this.getBuild(id);
     });
-    return this.getBuild(id);
   }
 
   async redraw(id: number, keys: DrawingKey[], notes: string): Promise<BuildDto> {
-    const build = await this.requireBuild(id);
-    await this.assertIdle(id);
-    const set = await this.requireSet(id);
-    if (set.status === "approved") throw new StudioError("Reopen the approved drawings before redrawing.", 409, "DRAWINGS_APPROVED");
-    if (set.configSignature !== configSignature(build.config)) {
-      throw new StudioError("The build changed since these drawings were made. Generate new drawings instead.", 409, "DRAWINGS_STALE");
-    }
-    const views = DRAWING_VIEWS.filter(v => keys.includes(v));
-    const parts = includedParts(build.config).filter(p => keys.includes(partKey(p)));
-    if (views.length + parts.length === 0) throw new StudioError("Pick at least one drawing to redraw.", 400, "NO_VIEWS");
-    await this.assertBudget(views.length + parts.length);
-    await this.store.updateDrawingSet(set.id, { notes });
-    await this.startJob(id, "redraw", [...views, ...parts.map(partKey)], async () => {
-      if (views.length) await this.drawViews(build, set, views, notes);
-      if (parts.length) await this.drawParts(build, set, parts, notes);
+    return this.withBuildLock(id, async () => {
+      const build = await this.requireBuild(id);
+      await this.assertIdle(id);
+      const set = await this.requireSet(id);
+      if (set.status === "approved") throw new StudioError("Reopen the approved drawings before redrawing.", 409, "DRAWINGS_APPROVED");
+      if (set.configSignature !== configSignature(build.config)) {
+        throw new StudioError("The build changed since these drawings were made. Generate new drawings instead.", 409, "DRAWINGS_STALE");
+      }
+      const views = DRAWING_VIEWS.filter(v => keys.includes(v));
+      const parts = includedParts(build.config).filter(p => keys.includes(partKey(p)));
+      if (views.length + parts.length === 0) throw new StudioError("Pick at least one drawing to redraw.", 400, "NO_VIEWS");
+      await this.assertBudget(views.length + parts.length);
+      await this.startJob(id, "redraw", [...views, ...parts.map(partKey)], async () => {
+        if (views.length) await this.drawViews(build, set, views, notes);
+        if (parts.length) await this.drawParts(build, set, parts, notes);
+      }, () => this.store.updateDrawingSet(set.id, { notes }));
+      return this.getBuild(id);
     });
-    return this.getBuild(id);
   }
 
   async approve(id: number): Promise<BuildDto> {
-    const build = await this.requireBuild(id);
-    await this.assertIdle(id);
-    const set = await this.requireSet(id);
-    if (set.configSignature !== configSignature(build.config)) {
-      throw new StudioError("The build changed since these drawings were made. Generate new drawings first.", 409, "DRAWINGS_STALE");
-    }
-    const drawings = await this.store.listDrawings(set.id);
-    const missing = [
-      ...DRAWING_VIEWS.filter(v => !drawings.some(d => d.view === v)).map(v => DRAWING_VIEW_LABELS[v].toLowerCase()),
-      ...includedParts(build.config).filter(p => !drawings.some(d => d.view === partKey(p))).map(p => `${PART_LABELS[p].toLowerCase()} close-up`),
-    ];
-    if (missing.length) throw new StudioError(`Missing drawings: ${missing.join(", ")}. Redraw them before approving.`, 409, "DRAWINGS_INCOMPLETE");
-    await this.store.updateDrawingSet(set.id, { status: "approved", approvedAt: new Date() });
-    return this.getBuild(id);
+    return this.withBuildLock(id, async () => {
+      const build = await this.requireBuild(id);
+      await this.assertIdle(id);
+      const set = await this.requireSet(id);
+      if (set.configSignature !== configSignature(build.config)) {
+        throw new StudioError("The build changed since these drawings were made. Generate new drawings first.", 409, "DRAWINGS_STALE");
+      }
+      const drawings = await this.store.listDrawings(set.id);
+      const missing = [
+        ...DRAWING_VIEWS.filter(v => !drawings.some(d => d.view === v)).map(v => DRAWING_VIEW_LABELS[v].toLowerCase()),
+        ...includedParts(build.config).filter(p => !drawings.some(d => d.view === partKey(p))).map(p => `${PART_LABELS[p].toLowerCase()} close-up`),
+      ];
+      if (missing.length) throw new StudioError(`Missing drawings: ${missing.join(", ")}. Redraw them before approving.`, 409, "DRAWINGS_INCOMPLETE");
+      await this.store.updateDrawingSet(set.id, { status: "approved", approvedAt: new Date() });
+      return this.getBuild(id);
+    });
   }
 
   async reopen(id: number): Promise<BuildDto> {
-    await this.assertIdle(id);
-    const set = await this.requireSet(id);
-    await this.store.updateDrawingSet(set.id, { status: "draft" });
-    return this.getBuild(id);
+    return this.withBuildLock(id, async () => {
+      await this.assertIdle(id);
+      const set = await this.requireSet(id);
+      await this.store.updateDrawingSet(set.id, { status: "draft" });
+      return this.getBuild(id);
+    });
   }
 
   private async drawViews(build: BuildRow, set: DrawingSetRow, views: DrawingView[], notes: string | null) {
@@ -350,92 +363,96 @@ export class Studio {
   // ─── Renders ──────────────────────────────────────────────────────────────
 
   async render(id: number, angles: RenderAngle[]): Promise<BuildDto> {
-    const build = await this.requireBuild(id);
-    await this.assertIdle(id);
-    const set = await this.requireSet(id);
-    if (set.status !== "approved") throw new StudioError("Approve the drawings before rendering.", 409, "DRAWINGS_NOT_APPROVED");
-    if (set.configSignature !== configSignature(build.config)) {
-      throw new StudioError("The build changed since the drawings were approved. Generate and approve new drawings first.", 409, "DRAWINGS_STALE");
-    }
-    const unique = RENDER_ANGLES.filter(a => angles.includes(a));
-    if (unique.length === 0) throw new StudioError("Pick at least one angle to render.", 400, "NO_ANGLES");
-    await this.assertBudget(unique.length);
-    const drawingRows = await this.store.listDrawings(set.id, true);
-    const drawings = Object.fromEntries(drawingRows.map(d => [d.view, { data: d.data, mime: d.mime }])) as Partial<Record<DrawingView, Img>>;
-    // Renders the designer kept (current ones for angles not being redone) set the look;
-    // they go first so the new angles match them.
-    const approvedAt = set.approvedAt;
-    const kept = approvedAt
-      ? (await this.store.latestRenders(id, set.id, true)).filter(r => r.createdAt >= approvedAt && !unique.includes(r.angle))
-      : [];
-    const finished: FinishReference[] = kept.map(r => ({ angle: r.angle, data: r.data, mime: r.mime }));
-    await this.startJob(id, "renders", unique, async () => {
-      const job = this.jobs.get(id)!;
-      // Straight-on views are made from a drawing in place, so they come out most faithful;
-      // they go first and the 3/4 angles then match their paint and materials.
-      const phases = [unique.filter(a => RENDER_BASE_VIEW[a]), unique.filter(a => !RENDER_BASE_VIEW[a])];
-      for (const phase of phases) {
-        const references = [...finished];
-        // Two at a time keeps provider load predictable without making the user wait for each angle.
-        const queue = [...phase];
-        const worker = async () => {
-          for (let angle = queue.shift(); angle; angle = queue.shift()) {
-            const current = angle;
-            await this.runItem(job, current, async () => {
-              const result = await this.ai.image({
-                kind: "render",
-                prompt: renderPrompt(build.config, current),
-                quality: env.renderQuality,
-                conditioning: renderConditioning(current, drawings, references),
-                mockLabel: `${build.config.make} ${build.config.model} — ${current.toUpperCase()}`,
-              });
-              await this.store.recordUsage("render", result.inputTokens, result.outputTokens);
-              console.log(`[studio] render ${current} (${env.renderQuality}): ${result.inputTokens} in / ${result.outputTokens} out tokens`);
-              await this.store.addRender(id, set.id, current, result);
-              finished.push({ angle: current, data: result.data, mime: result.mime });
-            });
-          }
-        };
-        await Promise.all([worker(), worker()]);
+    return this.withBuildLock(id, async () => {
+      const build = await this.requireBuild(id);
+      await this.assertIdle(id);
+      const set = await this.requireSet(id);
+      if (set.status !== "approved") throw new StudioError("Approve the drawings before rendering.", 409, "DRAWINGS_NOT_APPROVED");
+      if (set.configSignature !== configSignature(build.config)) {
+        throw new StudioError("The build changed since the drawings were approved. Generate and approve new drawings first.", 409, "DRAWINGS_STALE");
       }
+      const unique = RENDER_ANGLES.filter(a => angles.includes(a));
+      if (unique.length === 0) throw new StudioError("Pick at least one angle to render.", 400, "NO_ANGLES");
+      await this.assertBudget(unique.length);
+      const drawingRows = await this.store.listDrawings(set.id, true);
+      const drawings = Object.fromEntries(drawingRows.map(d => [d.view, { data: d.data, mime: d.mime }])) as Partial<Record<DrawingView, Img>>;
+      // Renders the designer kept (current ones for angles not being redone) set the look;
+      // they go first so the new angles match them.
+      const approvedAt = set.approvedAt;
+      const kept = approvedAt
+        ? (await this.store.latestRenders(id, set.id, true)).filter(r => r.createdAt >= approvedAt && !unique.includes(r.angle))
+        : [];
+      const finished: FinishReference[] = kept.map(r => ({ angle: r.angle, data: r.data, mime: r.mime }));
+      await this.startJob(id, "renders", unique, async () => {
+        const job = this.jobs.get(id)!;
+        // Straight-on views are made from a drawing in place, so they come out most faithful;
+        // they go first and the 3/4 angles then match their paint and materials.
+        const phases = [unique.filter(a => RENDER_BASE_VIEW[a]), unique.filter(a => !RENDER_BASE_VIEW[a])];
+        for (const phase of phases) {
+          const references = [...finished];
+          // Two at a time keeps provider load predictable without making the user wait for each angle.
+          const queue = [...phase];
+          const worker = async () => {
+            for (let angle = queue.shift(); angle; angle = queue.shift()) {
+              const current = angle;
+              await this.runItem(job, current, async () => {
+                const result = await this.ai.image({
+                  kind: "render",
+                  prompt: renderPrompt(build.config, current),
+                  quality: env.renderQuality,
+                  conditioning: renderConditioning(current, drawings, references),
+                  mockLabel: `${build.config.make} ${build.config.model} — ${current.toUpperCase()}`,
+                });
+                await this.store.recordUsage("render", result.inputTokens, result.outputTokens);
+                console.log(`[studio] render ${current} (${env.renderQuality}): ${result.inputTokens} in / ${result.outputTokens} out tokens`);
+                await this.store.addRender(id, set.id, current, result);
+                finished.push({ angle: current, data: result.data, mime: result.mime });
+              });
+            }
+          };
+          await Promise.all([worker(), worker()]);
+        }
+      });
+      return this.getBuild(id);
     });
-    return this.getBuild(id);
   }
 
   // ─── Export ───────────────────────────────────────────────────────────────
 
   async exportBuild(id: number): Promise<{ filename: string; zip: Buffer }> {
-    const build = await this.requireBuild(id);
-    await this.assertIdle(id);
-    const set = await this.requireSet(id);
-    const signature = configSignature(build.config);
-    if (set.status !== "approved" || !set.approvedAt) {
-      throw new StudioError("Approve the drawings before exporting a production package.", 409, "DRAWINGS_NOT_APPROVED");
-    }
-    if (set.configSignature !== signature) {
-      throw new StudioError("The build changed since the drawings were approved. Approve new drawings before exporting.", 409, "DRAWINGS_STALE");
-    }
-    const cache = await this.ensurePartSpecs(build);
-    const approvedAt = set.approvedAt;
-    const renders = (await this.store.latestRenders(id, set.id, true)).filter(r => r.createdAt >= approvedAt);
-    const partSheets = await Promise.all(includedParts(build.config).map(async partId => {
-      const drawing = await this.store.getDrawing(set.id, partKey(partId));
-      return drawing ? { partId, drawing: { data: drawing.data, mime: drawing.mime }, svg: await this.partSheet(id, partId) } : null;
-    }));
-    const zip = await buildExportZip({
-      buildId: id,
-      name: build.name,
-      config: build.config,
-      configSignature: signature,
-      approvedAt,
-      drawings: (await this.store.listDrawings(set.id, true)).filter((d): d is typeof d & { view: DrawingView } => !d.view.startsWith("part:")),
-      partSheets: partSheets.filter(s => s !== null),
-      renders,
-      specs: cache.specs,
-      specSource: cache.source,
-      vehicle: await this.vehicleFacts(build.config),
+    return this.withBuildLock(id, async () => {
+      const build = await this.requireBuild(id);
+      await this.assertIdle(id);
+      const set = await this.requireSet(id);
+      const signature = configSignature(build.config);
+      if (set.status !== "approved" || !set.approvedAt) {
+        throw new StudioError("Approve the drawings before exporting a production package.", 409, "DRAWINGS_NOT_APPROVED");
+      }
+      if (set.configSignature !== signature) {
+        throw new StudioError("The build changed since the drawings were approved. Approve new drawings before exporting.", 409, "DRAWINGS_STALE");
+      }
+      const cache = await this.ensurePartSpecs(build);
+      const approvedAt = set.approvedAt;
+      const renders = (await this.store.latestRenders(id, set.id, true)).filter(r => r.createdAt >= approvedAt);
+      const partSheets = await Promise.all(includedParts(build.config).map(async partId => {
+        const drawing = await this.store.getDrawing(set.id, partKey(partId));
+        return drawing ? { partId, drawing: { data: drawing.data, mime: drawing.mime }, svg: await this.partSheet(id, partId) } : null;
+      }));
+      const zip = await buildExportZip({
+        buildId: id,
+        name: build.name,
+        config: build.config,
+        configSignature: signature,
+        approvedAt,
+        drawings: (await this.store.listDrawings(set.id, true)).filter((d): d is typeof d & { view: DrawingView } => !d.view.startsWith("part:")),
+        partSheets: partSheets.filter(s => s !== null),
+        renders,
+        specs: cache.specs,
+        specSource: cache.source,
+        vehicle: await this.vehicleFacts(build.config),
+      });
+      return { filename: `${slug(build.name)}-production.zip`, zip };
     });
-    return { filename: `${slug(build.name)}-production.zip`, zip };
   }
 
   // ─── Jobs ─────────────────────────────────────────────────────────────────
@@ -445,20 +462,33 @@ export class Studio {
     await this.jobs.get(id)?.promise;
   }
 
-  private async startJob(id: number, kind: JobDto["kind"], items: string[], run: () => Promise<void>) {
-    // This local guard is not a distributed execution lease. Phase 02B adds atomic locking.
+  private async withBuildLock<T>(id: number, work: () => Promise<T>): Promise<T> {
+    try { return await this.store.withBuildLock(id, work); }
+    catch (error) {
+      if (error instanceof BuildLockBusyError) throw new StudioError("A build operation is already running.", 409, "JOB_RUNNING");
+      throw error;
+    }
+  }
+
+  private async startJob(id: number, kind: JobDto["kind"], items: string[], run: () => Promise<void>, prepare?: () => Promise<void>) {
     const active = this.jobs.get(id);
     if (active && !active.done) throw new StudioError("Generation is still running for this build.", 409, "JOB_RUNNING");
     const job: Job = {
-      buildId: id, kind, pending: [...items], failed: [], startedAt: new Date().toISOString(),
+      buildId: id, owner: randomUUID(), kind, pending: [...items], failed: [], startedAt: new Date().toISOString(),
       done: false, promise: Promise.resolve(), writes: Promise.resolve(),
     };
+    // Atomic database ownership is established before any destructive preparation or AI work.
+    if (!(await this.store.claimJob(id, job.owner, this.snapshot(job)))) {
+      throw new StudioError("Generation is still running for this build.", 409, "JOB_RUNNING");
+    }
     this.jobs.set(id, job);
     try {
-      // Persist before initiating any AI work or acknowledging the request.
-      await this.persistJob(job);
+      await prepare?.();
     } catch (error) {
-      this.jobs.delete(id);
+      for (const item of [...job.pending]) await this.finishItem(job, item, message(error));
+      job.done = true;
+      try { await this.persistJob(job); }
+      catch (persistError) { job.done = false; throw persistError; }
       throw error;
     }
     job.promise = Promise.resolve().then(run)
@@ -478,13 +508,21 @@ export class Studio {
       });
   }
 
-  private persistJob(job: Job): Promise<void> {
-    const snapshot: JobDto = {
+  private snapshot(job: Job): JobDto {
+    return {
       kind: job.kind, pending: [...job.pending], failed: job.failed.map(f => ({ ...f })),
       startedAt: job.startedAt, done: job.done,
     };
+  }
+
+  private persistJob(job: Job): Promise<void> {
+    const snapshot = this.snapshot(job);
     // Snapshot at mutation time, serialize writes so parallel workers cannot regress progress.
-    job.writes = job.writes.then(() => this.store.saveJob(job.buildId, snapshot));
+    job.writes = job.writes.then(async () => {
+      if (!(await this.store.saveJob(job.buildId, job.owner, snapshot))) {
+        throw new Error("Generation ownership lost.");
+      }
+    });
     return job.writes;
   }
 

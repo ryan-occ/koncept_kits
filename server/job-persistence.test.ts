@@ -17,11 +17,13 @@ function isolatedUrl(raw: string) {
 
 async function verifyLifecycle(writer: Store, reader: Store) {
   const build = await writer.createBuild("Synthetic persistence test", defaultConfig());
+  let imageCalls = 0;
   let release!: () => void;
   const barrier = new Promise<void>(resolve => { release = resolve; });
   const ai: AiProvider = {
     mode: "mock",
     async image(req) {
+      imageCalls++;
       await barrier;
       return { ...mockImage("synthetic", req.kind), inputTokens: 0, outputTokens: 0 };
     },
@@ -30,35 +32,59 @@ async function verifyLifecycle(writer: Store, reader: Store) {
   const studio = new Studio(writer, ai, { dailyImageLimit: 1000 });
   const observer = new Studio(reader, ai, { dailyImageLimit: 1000 });
   try {
-    await studio.generateDrawings(build.id);
+    const contenders = await Promise.allSettled([studio.generateDrawings(build.id), observer.generateDrawings(build.id)]);
+    expect(contenders.filter(r => r.status === "fulfilled")).toHaveLength(1);
+    expect(contenders.filter(r => r.status === "rejected")).toEqual([
+      expect.objectContaining({ reason: expect.objectContaining({ code: "JOB_RUNNING" }) }),
+    ]);
     const running = (await observer.getBuild(build.id)).job;
     expect(running).toMatchObject({ kind: "drawings", done: false, failed: [] });
     expect(running?.pending.length).toBeGreaterThan(0);
     await expect(observer.updateBuild(build.id, { name: "blocked" })).rejects.toMatchObject({ code: "JOB_RUNNING" });
     release();
-    await studio.waitForJob(build.id);
+    await Promise.all([studio.waitForJob(build.id), observer.waitForJob(build.id)]);
     expect((await observer.getBuild(build.id)).job).toEqual({
       kind: "drawings", done: true, pending: [], failed: [], startedAt: running?.startedAt,
     });
+    expect(imageCalls).toBe(running!.pending.length);
     expect((await reader.getBuild(build.id))?.name).toBe("Synthetic persistence test");
   } finally {
     release();
-    await studio.waitForJob(build.id);
+    await Promise.all([studio.waitForJob(build.id), observer.waitForJob(build.id)]);
     await writer.deleteBuild(build.id);
   }
   expect(await reader.getJob(build.id)).toBeNull();
+}
+
+async function verifyFencing(first: Store, second: Store) {
+  const build = await first.createBuild("Synthetic ownership test", defaultConfig());
+  const job: JobDto = { kind: "drawings", pending: ["side"], failed: [], startedAt: new Date().toISOString(), done: false };
+  try {
+    const results = await Promise.all([first.claimJob(build.id, "owner-a", job), second.claimJob(build.id, "owner-b", job)]);
+    expect(results.filter(Boolean)).toHaveLength(1);
+    const owner = results[0] ? "owner-a" : "owner-b";
+    const loser = results[0] ? "owner-b" : "owner-a";
+    expect(await second.saveJob(build.id, loser, { ...job, done: true, pending: [] })).toBe(false);
+    expect(await first.saveJob(build.id, owner, { ...job, done: true, pending: [] })).toBe(true);
+    expect(await second.claimJob(build.id, "next-owner", job)).toBe(true);
+    expect(await first.saveJob(build.id, owner, { ...job, done: true, pending: [] })).toBe(false);
+    expect(await second.getJob(build.id)).toEqual(job);
+  } finally {
+    await first.deleteBuild(build.id);
+  }
 }
 
 describe("generation snapshots", () => {
   it("persists lifecycle outside a Studio instance in memory", async () => {
     const store = new MemoryStore();
     await verifyLifecycle(store, store);
+    await verifyFencing(store, store);
   });
   it("stores independent snapshots rather than mutable job references", async () => {
     const store = new MemoryStore();
     const build = await store.createBuild("Snapshot", defaultConfig());
     const job: JobDto = { kind: "drawings", pending: ["side"], failed: [], startedAt: new Date().toISOString(), done: false };
-    await store.saveJob(build.id, job);
+    expect(await store.claimJob(build.id, "snapshot-owner", job)).toBe(true);
     job.pending.length = 0;
     const read = (await store.getJob(build.id))!;
     expect(read.pending).toEqual(["side"]);
@@ -76,7 +102,7 @@ describe("generation snapshots", () => {
     try {
       await first.init();
       id = (await first.createBuild("Synthetic restart test", defaultConfig())).id;
-      await first.saveJob(id, snapshot);
+      expect(await first.claimJob(id, "restart-owner", snapshot)).toBe(true);
     } finally {
       await first.close();
     }
@@ -98,6 +124,7 @@ describe("generation snapshots", () => {
       await writer.init();
       await reader.init();
       await verifyLifecycle(writer, reader);
+      await verifyFencing(writer, reader);
     } finally {
       await Promise.all([writer.close(), reader.close()]);
     }

@@ -52,6 +52,10 @@ export interface PartSpecCache {
   source: "ai" | "estimate";
 }
 
+export class BuildLockBusyError extends Error {
+  constructor() { super("Build operation already in progress."); }
+}
+
 export interface Store {
   readonly kind: "postgres" | "memory";
   init(): Promise<void>;
@@ -60,9 +64,11 @@ export interface Store {
   createBuild(name: string, config: BuildConfig): Promise<BuildRow>;
   updateBuild(id: number, patch: { name?: string; config?: BuildConfig }): Promise<BuildRow | null>;
   deleteBuild(id: number): Promise<boolean>;
-  /** Latest generation snapshot for a build. No execution lease is implied. */
+  /** Serialize admission and build mutations, not long-running AI work. */
+  withBuildLock<T>(buildId: number, work: () => Promise<T>): Promise<T>;
   getJob(buildId: number): Promise<JobDto | null>;
-  saveJob(buildId: number, job: JobDto): Promise<void>;
+  claimJob(buildId: number, owner: string, job: JobDto): Promise<boolean>;
+  saveJob(buildId: number, owner: string, job: JobDto): Promise<boolean>;
   listFavoriteGroups(): Promise<string[]>;
   createFavoriteGroup(name: string): Promise<string>;
   listFavoriteVehicles(): Promise<FavoriteVehicle[]>;
@@ -100,7 +106,8 @@ export class MemoryStore implements Store {
   private drawings: DrawingRow[] = [];
   private renders: RenderRow[] = [];
   private specs = new Map<number, PartSpecCache>();
-  private jobs = new Map<number, JobDto>();
+  private jobs = new Map<number, { owner: string; snapshot: JobDto }>();
+  private buildLocks = new Set<number>();
   private favoriteVehicles = new Map<string, FavoriteVehicle>();
   private favoriteGroups = new Map<string, string>([["favorites", "Favorites"]]);
   private usage: Array<{ kind: string; at: Date }> = [];
@@ -131,13 +138,28 @@ export class MemoryStore implements Store {
     this.jobs.delete(id);
     return existed;
   }
+  async withBuildLock<T>(buildId: number, work: () => Promise<T>): Promise<T> {
+    if (this.buildLocks.has(buildId)) throw new BuildLockBusyError();
+    this.buildLocks.add(buildId);
+    try { return await work(); }
+    finally { this.buildLocks.delete(buildId); }
+  }
   async getJob(buildId: number) {
     const job = this.jobs.get(buildId);
-    return job ? structuredClone(job) : null;
+    return job ? structuredClone(job.snapshot) : null;
   }
-  async saveJob(buildId: number, job: JobDto) {
+  async claimJob(buildId: number, owner: string, job: JobDto) {
     if (!this.builds.has(buildId)) throw new Error("Build not found.");
-    this.jobs.set(buildId, structuredClone(job));
+    const current = this.jobs.get(buildId);
+    if (current && !current.snapshot.done) return false;
+    this.jobs.set(buildId, { owner, snapshot: structuredClone(job) });
+    return true;
+  }
+  async saveJob(buildId: number, owner: string, job: JobDto) {
+    const current = this.jobs.get(buildId);
+    if (!current || current.owner !== owner || current.snapshot.done) return false;
+    this.jobs.set(buildId, { owner, snapshot: structuredClone(job) });
+    return true;
   }
   async listFavoriteVehicles() {
     return [...this.favoriteVehicles.values()].sort((a, b) =>
@@ -238,6 +260,7 @@ CREATE TABLE IF NOT EXISTS generation_jobs (
   snapshot JSONB NOT NULL CHECK (jsonb_typeof(snapshot) = 'object'),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE generation_jobs ADD COLUMN IF NOT EXISTS owner_token TEXT;
 CREATE TABLE IF NOT EXISTS drawing_sets (
   id SERIAL PRIMARY KEY,
   build_id INTEGER NOT NULL UNIQUE REFERENCES builds(id) ON DELETE CASCADE,
@@ -313,9 +336,12 @@ const favoriteVehicle = (r: Row): FavoriteVehicle => ({
 export class PostgresStore implements Store {
   readonly kind = "postgres" as const;
   private pool: pg.Pool;
+  private lockPool: pg.Pool;
 
   constructor(connectionString: string) {
     this.pool = new pg.Pool({ connectionString, max: 5 });
+    this.lockPool = new pg.Pool({ connectionString, max: 5 });
+    this.lockPool.on("error", error => console.error("[db] idle lock client error", error));
     this.pool.on("error", error => console.error("[db] idle client error", error));
   }
 
@@ -324,18 +350,48 @@ export class PostgresStore implements Store {
   }
 
   async init() { await this.pool.query(SCHEMA); }
-  async close() { await this.pool.end(); }
+  async close() { await Promise.all([this.pool.end(), this.lockPool.end()]); }
+
+  async withBuildLock<T>(buildId: number, work: () => Promise<T>): Promise<T> {
+    // Separate pool so concurrent admissions cannot exhaust the pool used by work().
+    // Transaction-scoped advisory locks release on rollback or connection loss.
+    const client = await this.lockPool.connect();
+    let broken = false;
+    try {
+      await client.query("BEGIN");
+      const { rows } = await client.query("SELECT pg_try_advisory_xact_lock(187440721, $1::integer) AS acquired", [buildId]);
+      if (!rows[0]?.acquired) throw new BuildLockBusyError();
+      const result = await work();
+      await client.query("COMMIT");
+      return result;
+    } catch (error) {
+      try { await client.query("ROLLBACK"); } catch { broken = true; }
+      throw error;
+    } finally {
+      client.release(broken);
+    }
+  }
 
   async getJob(buildId: number): Promise<JobDto | null> {
     const [row] = await this.q("SELECT snapshot FROM generation_jobs WHERE build_id = $1", [buildId]);
     return row ? row.snapshot as JobDto : null;
   }
-  async saveJob(buildId: number, job: JobDto): Promise<void> {
-    await this.q(
-      `INSERT INTO generation_jobs (build_id, snapshot) VALUES ($1, $2)
-       ON CONFLICT (build_id) DO UPDATE SET snapshot = EXCLUDED.snapshot, updated_at = now()`,
-      [buildId, job],
+  async claimJob(buildId: number, owner: string, job: JobDto): Promise<boolean> {
+    const result = await this.pool.query(
+      `INSERT INTO generation_jobs (build_id, owner_token, snapshot) VALUES ($1, $2, $3)
+       ON CONFLICT (build_id) DO UPDATE SET owner_token = EXCLUDED.owner_token, snapshot = EXCLUDED.snapshot, updated_at = now()
+       WHERE generation_jobs.snapshot->>'done' = 'true'`,
+      [buildId, owner, job],
     );
+    return result.rowCount === 1;
+  }
+  async saveJob(buildId: number, owner: string, job: JobDto): Promise<boolean> {
+    const result = await this.pool.query(
+      `UPDATE generation_jobs SET snapshot = $3, updated_at = now()
+       WHERE build_id = $1 AND owner_token = $2 AND snapshot->>'done' = 'false'`,
+      [buildId, owner, job],
+    );
+    return result.rowCount === 1;
   }
 
   async listBuilds() { return (await this.q("SELECT id, name, config, created_at, updated_at FROM builds ORDER BY updated_at DESC")).map(build); }
