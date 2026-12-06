@@ -65,6 +65,31 @@ describe("generation snapshots", () => {
     read.pending.length = 0;
     expect((await store.getJob(build.id))?.pending).toEqual(["side"]);
   });
+  it.skipIf(!testUrl)("reads an unfinished snapshot after closing and reopening the database connection", async () => {
+    const url = isolatedUrl(testUrl!);
+    const first = new PostgresStore(url);
+    let id: number | undefined;
+    const snapshot: JobDto = {
+      kind: "redraw", pending: ["front"], failed: [{ item: "side", error: "Synthetic failure" }],
+      startedAt: "2026-01-01T00:00:00.000Z", done: false,
+    };
+    try {
+      await first.init();
+      id = (await first.createBuild("Synthetic restart test", defaultConfig())).id;
+      await first.saveJob(id, snapshot);
+    } finally {
+      await first.close();
+    }
+    const reopened = new PostgresStore(url);
+    try {
+      await reopened.init();
+      expect(await reopened.getJob(id!)).toEqual(snapshot);
+      expect((await reopened.getBuild(id!))?.name).toBe("Synthetic restart test");
+    } finally {
+      if (id !== undefined) await reopened.deleteBuild(id);
+      await reopened.close();
+    }
+  }, 30_000);
   it.skipIf(!testUrl)("persists across independent PostgreSQL connections and preserves existing build data", async () => {
     const url = isolatedUrl(testUrl!);
     const writer = new PostgresStore(url);
