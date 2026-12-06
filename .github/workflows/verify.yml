@@ -12,6 +12,20 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: koncept_test
+          POSTGRES_PASSWORD: koncept_test
+          POSTGRES_DB: koncept_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U koncept_test -d koncept_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     env:
       AI_MODE: mock
       OPENAI_API_KEY: ""
@@ -29,4 +43,8 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - name: PostgreSQL persistence integration
+        run: npm test -- server/job-persistence.test.ts
+        env:
+          KONCEPT_TEST_DATABASE_URL: postgresql://koncept_test:koncept_test@127.0.0.1:5432/koncept_test
       - run: npm run build

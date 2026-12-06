@@ -5,7 +5,7 @@
  */
 import pg from "pg";
 import {
-  favoriteVehicleKey, type BuildConfig, type DrawingKey, type FavoriteVehicle, type FavoriteVehicleImportResult, type RenderAngle,
+  favoriteVehicleKey, type BuildConfig, type DrawingKey, type FavoriteVehicle, type FavoriteVehicleImportResult, type RenderAngle, type JobDto,
 } from "../shared/types";
 import type { PartSpec } from "./domain/part-specs";
 
@@ -60,6 +60,9 @@ export interface Store {
   createBuild(name: string, config: BuildConfig): Promise<BuildRow>;
   updateBuild(id: number, patch: { name?: string; config?: BuildConfig }): Promise<BuildRow | null>;
   deleteBuild(id: number): Promise<boolean>;
+  /** Latest generation snapshot for a build. No execution lease is implied. */
+  getJob(buildId: number): Promise<JobDto | null>;
+  saveJob(buildId: number, job: JobDto): Promise<void>;
   listFavoriteGroups(): Promise<string[]>;
   createFavoriteGroup(name: string): Promise<string>;
   listFavoriteVehicles(): Promise<FavoriteVehicle[]>;
@@ -97,6 +100,7 @@ export class MemoryStore implements Store {
   private drawings: DrawingRow[] = [];
   private renders: RenderRow[] = [];
   private specs = new Map<number, PartSpecCache>();
+  private jobs = new Map<number, JobDto>();
   private favoriteVehicles = new Map<string, FavoriteVehicle>();
   private favoriteGroups = new Map<string, string>([["favorites", "Favorites"]]);
   private usage: Array<{ kind: string; at: Date }> = [];
@@ -124,7 +128,16 @@ export class MemoryStore implements Store {
     const existed = this.builds.delete(id);
     for (const set of [...this.sets.values()].filter(s => s.buildId === id)) this.dropSet(set.id);
     this.specs.delete(id);
+    this.jobs.delete(id);
     return existed;
+  }
+  async getJob(buildId: number) {
+    const job = this.jobs.get(buildId);
+    return job ? structuredClone(job) : null;
+  }
+  async saveJob(buildId: number, job: JobDto) {
+    if (!this.builds.has(buildId)) throw new Error("Build not found.");
+    this.jobs.set(buildId, structuredClone(job));
   }
   async listFavoriteVehicles() {
     return [...this.favoriteVehicles.values()].sort((a, b) =>
@@ -220,6 +233,11 @@ CREATE TABLE IF NOT EXISTS builds (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+CREATE TABLE IF NOT EXISTS generation_jobs (
+  build_id INTEGER PRIMARY KEY REFERENCES builds(id) ON DELETE CASCADE,
+  snapshot JSONB NOT NULL CHECK (jsonb_typeof(snapshot) = 'object'),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 CREATE TABLE IF NOT EXISTS drawing_sets (
   id SERIAL PRIMARY KEY,
   build_id INTEGER NOT NULL UNIQUE REFERENCES builds(id) ON DELETE CASCADE,
@@ -306,6 +324,19 @@ export class PostgresStore implements Store {
   }
 
   async init() { await this.pool.query(SCHEMA); }
+  async close() { await this.pool.end(); }
+
+  async getJob(buildId: number): Promise<JobDto | null> {
+    const [row] = await this.q("SELECT snapshot FROM generation_jobs WHERE build_id = $1", [buildId]);
+    return row ? row.snapshot as JobDto : null;
+  }
+  async saveJob(buildId: number, job: JobDto): Promise<void> {
+    await this.q(
+      `INSERT INTO generation_jobs (build_id, snapshot) VALUES ($1, $2)
+       ON CONFLICT (build_id) DO UPDATE SET snapshot = EXCLUDED.snapshot, updated_at = now()`,
+      [buildId, job],
+    );
+  }
 
   async listBuilds() { return (await this.q("SELECT id, name, config, created_at, updated_at FROM builds ORDER BY updated_at DESC")).map(build); }
   async getBuild(id: number) {
