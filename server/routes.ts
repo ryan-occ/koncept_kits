@@ -205,7 +205,7 @@ export function apiRouter(studio: Studio, library?: VehicleLibrary, paintLibrary
   router.get("/usage/accounting", wrap(async (_req, res) => res.json(await studio.usageAccounting())));
   router.get("/usage/budget", wrap(async (_req, res) => {
     res.setHeader("Cache-Control", "no-store");
-    res.json({ policy: await studio.store.getBudgetPolicy(), currency: "USD", unit: "microdollars", enforcement: "non_atomic_preflight" });
+    res.json({ policy: await studio.store.getBudgetPolicy(), currency: "USD", unit: "microdollars", enforcement: "atomic_reservation" });
   }));
   router.get("/paint-library", wrap(async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
