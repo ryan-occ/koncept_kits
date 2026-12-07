@@ -1,3 +1,4 @@
+import { ConfirmationError, authorizeAttempt } from "./ai-confirmation";
 import { BudgetError } from "./ai-budget";
 /**
  * The only module that talks to OpenAI. Everything else asks for "an image from
@@ -84,7 +85,7 @@ function client(): OpenAI {
 
 export function toAiError(error: unknown): AiError {
   if (error instanceof AiError) return error;
-  if (error instanceof BudgetError) return new AiError(error.message, error.status, error.code);
+  if (error instanceof BudgetError || error instanceof ConfirmationError) return new AiError(error.message, error.status, error.code);
   const source = error as { status?: number; message?: string };
   const message = error instanceof Error ? error.message : String(error);
   if (source.status === 402 || /insufficient_quota|billing|spend.?cap/i.test(message)) {
@@ -111,6 +112,7 @@ export function orderConditioning(conditioning: ConditioningImage[] = []): Condi
   return [...conditioning.filter(c => c.role === "base"), ...conditioning.filter(c => c.role === "reference")];
 }
 
+const confirmedAttempt: typeof accountAttempt = (ledger, meta, run) => accountAttempt(ledger, meta, run, authorizeAttempt(meta));
 function liveProvider(ledger?: AiLedger): AiProvider {
 const live: AiProvider = {
   mode: "live",
@@ -118,7 +120,7 @@ const live: AiProvider = {
     const ordered = orderConditioning(conditioning);
     const fullPrompt = composePrompt(prompt, ordered);
     try {
-      return await accountAttempt(ledger, { operation: kind, endpoint: ordered.length ? "images.edit" : "images.generate", mode: "live", model: env.imageModel }, async report => {
+      return await confirmedAttempt(ledger, { operation: kind, endpoint: ordered.length ? "images.edit" : "images.generate", mode: "live", model: env.imageModel }, async report => {
       const api = client();
       const response = ordered.length
         ? await api.images.edit({
@@ -152,7 +154,7 @@ const live: AiProvider = {
   },
   async json(prompt, signal, operation = "spec") {
     try {
-      return await accountAttempt(ledger, { operation, endpoint: "chat.completions", mode: "live", model: env.textModel }, async report => {
+      return await confirmedAttempt(ledger, { operation, endpoint: "chat.completions", mode: "live", model: env.textModel }, async report => {
       const response = await client().chat.completions.create({
         model: env.textModel,
         messages: [{ role: "user", content: prompt }],
@@ -173,7 +175,7 @@ const live: AiProvider = {
   },
   async research(prompt, signal) {
     try {
-      return await accountAttempt(ledger, { operation: "research", endpoint: "responses", mode: "live", model: env.textModel }, async report => {
+      return await confirmedAttempt(ledger, { operation: "research", endpoint: "responses", mode: "live", model: env.textModel }, async report => {
       const response = await client().responses.create({
         model: env.textModel,
         tools: [{ type: "web_search" }],
