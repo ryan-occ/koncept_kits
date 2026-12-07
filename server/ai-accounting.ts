@@ -1,4 +1,4 @@
-import { checkBudget, type BudgetStore, type BudgetQuote } from "./ai-budget";
+import { BudgetError, checkBudget, type BudgetStore, type BudgetQuote } from "./ai-budget";
 import { randomUUID } from "node:crypto";
 
 export type AiOperation = "drawing" | "render" | "spec" | "research";
@@ -60,11 +60,13 @@ export function summarizeAttempts(attempts: AiAttempt[]) {
 /** A durable intent is required before dispatch. If finalization fails, the
  * pending record remains conservative evidence of a possible charge. */
 export async function accountAttempt<T>(ledger: AiLedger | undefined, meta: AttemptMetadata, run: (report: (usage: ReportedUsage) => void) => Promise<T>): Promise<T> {
+  if (meta.mode === "live" && (!ledger?.getBudgetPolicy || !ledger.listAiAttempts)) throw new BudgetError("AI_BUDGET_UNAVAILABLE", "AI budget data is unavailable.");
   if (!ledger) return run(() => {});
   const id = randomUUID();
+  const now = new Date();
   const quote = meta.mode === "live" && ledger.getBudgetPolicy && ledger.listAiAttempts
-    ? await checkBudget({ getBudgetPolicy: () => ledger.getBudgetPolicy!(), listAiAttempts: since => ledger.listAiAttempts!(since) }, meta) : undefined;
-  await ledger.beginAiAttempt({ ...meta, ...quote, id, startedAt: new Date().toISOString(), outcome: "pending",
+    ? await checkBudget({ getBudgetPolicy: () => ledger.getBudgetPolicy!(), listAiAttempts: since => ledger.listAiAttempts!(since) }, meta, now) : undefined;
+  await ledger.beginAiAttempt({ ...meta, ...quote, id, startedAt: now.toISOString(), outcome: "pending",
     finishedAt: null, inputTokens: null, outputTokens: null, webSearchCalls: null, errorCode: null });
   let usage: ReportedUsage = {};
   let result: T;
