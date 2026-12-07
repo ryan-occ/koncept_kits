@@ -76,22 +76,23 @@ export function parseJsonText(text: string): unknown {
 let cachedClient: OpenAI | null = null;
 function client(): OpenAI {
   if (!env.openaiKey) throw new AiError("OPENAI_API_KEY is not set.", 503, "AI_NOT_CONFIGURED");
-  cachedClient ??= new OpenAI({ apiKey: env.openaiKey, maxRetries: 1, timeout: 180_000 });
+  cachedClient ??= new OpenAI({ apiKey: env.openaiKey, maxRetries: 0, timeout: 180_000 });
   return cachedClient;
 }
 
-function toAiError(error: unknown): AiError {
+export function toAiError(error: unknown): AiError {
   if (error instanceof AiError) return error;
   const source = error as { status?: number; message?: string };
   const message = error instanceof Error ? error.message : String(error);
-  if (/insufficient_quota|billing|spend.?cap/i.test(message)) {
+  if (source.status === 402 || /insufficient_quota|billing|spend.?cap/i.test(message)) {
     return new AiError("OpenAI account has no remaining credit.", 402, "AI_QUOTA");
   }
   if (source.status === 429) return new AiError("OpenAI is rate limiting requests. Try again shortly.", 429, "AI_RATE_LIMIT");
   if (/safety|content.?policy|moderation/i.test(message)) {
     return new AiError("The image request was blocked by the content filter.", 422, "AI_BLOCKED");
   }
-  return new AiError(`Image provider error: ${message.slice(0, 200)}`, 502, "AI_UPSTREAM");
+  if (/timeout|timed out|abort|connection/i.test(message)) return new AiError("Provider response interrupted or timed out; outcome and charge may be uncertain.", 502, "AI_UNCERTAIN");
+  return new AiError("Provider request failed. Review saved outputs before retrying; outcome may be uncertain.", 502, "AI_UPSTREAM");
 }
 
 /** Conditioning images are labelled in the prompt in the order they are sent. */

@@ -44,7 +44,7 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - name: PostgreSQL persistence integration
-        run: npm test -- server/job-persistence.test.ts
+        run: npm test -- server/job-persistence.test.ts server/job-retry.test.ts
         env:
           KONCEPT_TEST_DATABASE_URL: postgresql://koncept_test:koncept_test@127.0.0.1:5432/koncept_test
       - run: npm run build

@@ -396,7 +396,23 @@ export class PostgresStore implements Store {
     return (await (this.ownedClient.getStore() ?? this.pool).query(sql, params)).rows;
   }
 
-  async init() { await this.pool.query(SCHEMA); }
+  async init() {
+    // Serialize schema initialization across processes, including cold starts.
+    // This single bigint advisory key is separate from the two-int build locks.
+    const client = await this.pool.connect();
+    let broken = false;
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT pg_advisory_xact_lock($1::bigint)", ["187440721001"]);
+      await client.query(SCHEMA);
+      await client.query("COMMIT");
+    } catch (error) {
+      try { await client.query("ROLLBACK"); } catch { broken = true; }
+      throw error;
+    } finally {
+      client.release(broken);
+    }
+  }
   async close() { await Promise.all([this.pool.end(), this.lockPool.end()]); }
 
   async withBuildLock<T>(buildId: number, work: () => Promise<T>): Promise<T> {
