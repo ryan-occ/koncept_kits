@@ -5,7 +5,7 @@
  * package is clearly marked as estimated.
  */
 import { z } from "zod";
-import type { AiProvider } from "../ai";
+import { AiError, type AiProvider } from "../ai";
 import { CF_MATERIALS, type CfMaterial } from "../../shared/catalog";
 import { PART_LABELS, type BuildConfig, type PartId } from "../../shared/types";
 import type { VehicleDimensions } from "../../shared/vehicles";
@@ -196,6 +196,7 @@ export async function generatePartSpecs(
     });
     return { specs, source: "ai", inputTokens: result.inputTokens, outputTokens: result.outputTokens };
   } catch (error) {
+    if (signal?.aborted || (signal && error instanceof AiError && ["AI_QUOTA", "AI_RATE_LIMIT", "AI_NOT_CONFIGURED"].includes(error.code))) throw error;
     console.warn("[part-specs] falling back to rule-based estimates:", error instanceof Error ? error.message : error);
     return { specs: estimates, source: "estimate", inputTokens: 0, outputTokens: 0 };
   }
