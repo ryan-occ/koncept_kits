@@ -4,6 +4,7 @@
  * Images live in Postgres as bytea — no object-storage sidecar needed.
  */
 import pg from "pg";
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
   favoriteVehicleKey, type BuildConfig, type DrawingKey, type FavoriteVehicle, type FavoriteVehicleImportResult, type RenderAngle, type JobDto,
 } from "../shared/types";
@@ -52,6 +53,16 @@ export interface PartSpecCache {
   source: "ai" | "estimate";
 }
 
+export const JOB_LEASE_MS = 120_000;
+export const JOB_HEARTBEAT_MS = 20_000;
+export const INTERRUPTED_MESSAGE = "Generation interrupted; provider outcome may be uncertain. Review saved outputs before retrying.";
+export class JobOwnershipLostError extends Error {
+  constructor() { super("Generation ownership or lease lost."); }
+}
+function interrupted(job: JobDto): JobDto {
+  return { ...job, done: true, pending: [], failed: [...job.failed, ...job.pending.map(item => ({ item, error: INTERRUPTED_MESSAGE }))] };
+}
+
 export class BuildLockBusyError extends Error {
   constructor() { super("Build operation already in progress."); }
 }
@@ -69,6 +80,9 @@ export interface Store {
   getJob(buildId: number): Promise<JobDto | null>;
   claimJob(buildId: number, owner: string, job: JobDto): Promise<boolean>;
   saveJob(buildId: number, owner: string, job: JobDto): Promise<boolean>;
+  renewJob(buildId: number, owner: string): Promise<boolean>;
+  recoverExpiredJobs(buildId?: number): Promise<number>;
+  withOwnedJob<T>(buildId: number, owner: string, work: () => Promise<T>): Promise<T>;
   listFavoriteGroups(): Promise<string[]>;
   createFavoriteGroup(name: string): Promise<string>;
   listFavoriteVehicles(): Promise<FavoriteVehicle[]>;
@@ -106,11 +120,14 @@ export class MemoryStore implements Store {
   private drawings: DrawingRow[] = [];
   private renders: RenderRow[] = [];
   private specs = new Map<number, PartSpecCache>();
-  private jobs = new Map<number, { owner: string; snapshot: JobDto }>();
+  private jobs = new Map<number, { owner: string | null; snapshot: JobDto; expiresAt: number }>();
+  private ownedWrites = new Set<number>();
   private buildLocks = new Set<number>();
   private favoriteVehicles = new Map<string, FavoriteVehicle>();
   private favoriteGroups = new Map<string, string>([["favorites", "Favorites"]]);
   private usage: Array<{ kind: string; at: Date }> = [];
+
+  constructor(private readonly leaseMs = JOB_LEASE_MS, private readonly now = Date.now) {}
 
   async init() {}
 
@@ -152,14 +169,41 @@ export class MemoryStore implements Store {
     if (!this.builds.has(buildId)) throw new Error("Build not found.");
     const current = this.jobs.get(buildId);
     if (current && !current.snapshot.done) return false;
-    this.jobs.set(buildId, { owner, snapshot: structuredClone(job) });
+    this.jobs.set(buildId, { owner, snapshot: structuredClone(job), expiresAt: this.now() + this.leaseMs });
     return true;
   }
   async saveJob(buildId: number, owner: string, job: JobDto) {
     const current = this.jobs.get(buildId);
-    if (!current || current.owner !== owner || current.snapshot.done) return false;
-    this.jobs.set(buildId, { owner, snapshot: structuredClone(job) });
+    if (!current || current.owner !== owner || current.snapshot.done || current.expiresAt <= this.now()) return false;
+    this.jobs.set(buildId, { ...current, snapshot: structuredClone(job) });
     return true;
+  }
+  async renewJob(buildId: number, owner: string) {
+    const current = this.jobs.get(buildId);
+    if (!current || current.owner !== owner || current.snapshot.done || current.expiresAt <= this.now()) return false;
+    current.expiresAt = this.now() + this.leaseMs;
+    return true;
+  }
+  async recoverExpiredJobs(buildId?: number) {
+    let count = 0;
+    for (const [id, current] of this.jobs) {
+      if ((buildId === undefined || id === buildId) && !current.snapshot.done &&
+          current.expiresAt <= this.now() && !this.ownedWrites.has(id) && !this.buildLocks.has(id)) {
+        this.jobs.set(id, { ...current, owner: null, snapshot: interrupted(current.snapshot) });
+        count++;
+      }
+    }
+    return count;
+  }
+  async withOwnedJob<T>(buildId: number, owner: string, work: () => Promise<T>): Promise<T> {
+    const current = this.jobs.get(buildId);
+    if (!current || current.owner !== owner || current.snapshot.done || current.expiresAt <= this.now()) {
+      throw new JobOwnershipLostError();
+    }
+    // MemoryStore's output operations synchronously mutate their maps before returning.
+    this.ownedWrites.add(buildId);
+    try { return await work(); }
+    finally { this.ownedWrites.delete(buildId); }
   }
   async listFavoriteVehicles() {
     return [...this.favoriteVehicles.values()].sort((a, b) =>
@@ -261,6 +305,8 @@ CREATE TABLE IF NOT EXISTS generation_jobs (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE generation_jobs ADD COLUMN IF NOT EXISTS owner_token TEXT;
+ALTER TABLE generation_jobs ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS generation_jobs_expiry_idx ON generation_jobs (lease_expires_at) WHERE snapshot->>'done' = 'false';
 CREATE TABLE IF NOT EXISTS drawing_sets (
   id SERIAL PRIMARY KEY,
   build_id INTEGER NOT NULL UNIQUE REFERENCES builds(id) ON DELETE CASCADE,
@@ -337,8 +383,9 @@ export class PostgresStore implements Store {
   readonly kind = "postgres" as const;
   private pool: pg.Pool;
   private lockPool: pg.Pool;
+  private ownedClient = new AsyncLocalStorage<pg.PoolClient>();
 
-  constructor(connectionString: string) {
+  constructor(connectionString: string, private readonly leaseMs = JOB_LEASE_MS) {
     this.pool = new pg.Pool({ connectionString, max: 5 });
     this.lockPool = new pg.Pool({ connectionString, max: 5 });
     this.lockPool.on("error", error => console.error("[db] idle lock client error", error));
@@ -346,7 +393,7 @@ export class PostgresStore implements Store {
   }
 
   private async q(sql: string, params: unknown[] = []): Promise<Row[]> {
-    return (await this.pool.query(sql, params)).rows;
+    return (await (this.ownedClient.getStore() ?? this.pool).query(sql, params)).rows;
   }
 
   async init() { await this.pool.query(SCHEMA); }
@@ -378,20 +425,77 @@ export class PostgresStore implements Store {
   }
   async claimJob(buildId: number, owner: string, job: JobDto): Promise<boolean> {
     const result = await this.pool.query(
-      `INSERT INTO generation_jobs (build_id, owner_token, snapshot) VALUES ($1, $2, $3)
-       ON CONFLICT (build_id) DO UPDATE SET owner_token = EXCLUDED.owner_token, snapshot = EXCLUDED.snapshot, updated_at = now()
+      `INSERT INTO generation_jobs (build_id, owner_token, snapshot, lease_expires_at)
+       VALUES ($1, $2, $3, clock_timestamp() + $4::integer * interval '1 millisecond')
+       ON CONFLICT (build_id) DO UPDATE SET owner_token = EXCLUDED.owner_token, snapshot = EXCLUDED.snapshot,
+         lease_expires_at = EXCLUDED.lease_expires_at, updated_at = now()
        WHERE generation_jobs.snapshot->>'done' = 'true'`,
-      [buildId, owner, job],
+      [buildId, owner, job, this.leaseMs],
     );
     return result.rowCount === 1;
   }
   async saveJob(buildId: number, owner: string, job: JobDto): Promise<boolean> {
     const result = await this.pool.query(
       `UPDATE generation_jobs SET snapshot = $3, updated_at = now()
-       WHERE build_id = $1 AND owner_token = $2 AND snapshot->>'done' = 'false'`,
+       WHERE build_id = $1 AND owner_token = $2 AND snapshot->>'done' = 'false'
+         AND lease_expires_at > clock_timestamp()`,
       [buildId, owner, job],
     );
     return result.rowCount === 1;
+  }
+  async renewJob(buildId: number, owner: string): Promise<boolean> {
+    const result = await this.pool.query(
+      `UPDATE generation_jobs SET lease_expires_at = clock_timestamp() + $3::integer * interval '1 millisecond'
+       WHERE build_id = $1 AND owner_token = $2 AND snapshot->>'done' = 'false'
+         AND lease_expires_at > clock_timestamp()`, [buildId, owner, this.leaseMs],
+    );
+    return result.rowCount === 1;
+  }
+  async recoverExpiredJobs(buildId?: number): Promise<number> {
+    const candidates = await this.q(
+      `SELECT build_id FROM generation_jobs WHERE snapshot->>'done' = 'false'
+       AND (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())
+       AND ($1::integer IS NULL OR build_id = $1) ORDER BY build_id LIMIT 100`, [buildId ?? null],
+    );
+    let count = 0;
+    for (const row of candidates) {
+      try {
+        count += await this.withBuildLock(row.build_id, async () => {
+          const result = await this.pool.query(
+            `UPDATE generation_jobs SET owner_token = NULL, lease_expires_at = NULL, updated_at = now(),
+               snapshot = snapshot || jsonb_build_object('done', true, 'pending', '[]'::jsonb,
+                 'failed', (snapshot->'failed') || COALESCE((SELECT jsonb_agg(jsonb_build_object('item', item, 'error', $2::text))
+                   FROM jsonb_array_elements_text(snapshot->'pending') AS items(item)), '[]'::jsonb))
+             WHERE build_id = $1 AND snapshot->>'done' = 'false'
+               AND (lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())`,
+            [row.build_id, INTERRUPTED_MESSAGE],
+          );
+          return result.rowCount ?? 0;
+        });
+      } catch (error) {
+        if (!(error instanceof BuildLockBusyError)) throw error;
+      }
+    }
+    return count;
+  }
+  // Only short database operations, never external provider calls.
+  async withOwnedJob<T>(buildId: number, owner: string, work: () => Promise<T>): Promise<T> {
+    const client = await this.pool.connect();
+    let broken = false;
+    try {
+      await client.query("BEGIN");
+      const { rows } = await client.query(
+        `SELECT build_id FROM generation_jobs WHERE build_id = $1 AND owner_token = $2
+         AND snapshot->>'done' = 'false' AND lease_expires_at > clock_timestamp() FOR UPDATE`, [buildId, owner],
+      );
+      if (!rows.length) throw new JobOwnershipLostError();
+      const result = await this.ownedClient.run(client, work);
+      await client.query("COMMIT");
+      return result;
+    } catch (error) {
+      try { await client.query("ROLLBACK"); } catch { broken = true; }
+      throw error;
+    } finally { client.release(broken); }
   }
 
   async listBuilds() { return (await this.q("SELECT id, name, config, created_at, updated_at FROM builds ORDER BY updated_at DESC")).map(build); }
@@ -481,6 +585,13 @@ export class PostgresStore implements Store {
     }
   }
   async createDrawingSet(buildId: number, configSignature: string) {
+    const owned = this.ownedClient.getStore();
+    if (owned) {
+      await owned.query("DELETE FROM drawing_sets WHERE build_id = $1", [buildId]);
+      const { rows } = await owned.query(
+        "INSERT INTO drawing_sets (build_id, config_signature) VALUES ($1, $2) RETURNING *", [buildId, configSignature]);
+      return set(rows[0]);
+    }
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
