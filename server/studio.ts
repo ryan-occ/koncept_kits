@@ -37,6 +37,7 @@ export class StudioError extends Error {
 interface Job extends JobDto {
   buildId: number;
   owner: string;
+  halt?: string;
   controller: AbortController;
   heartbeat?: ReturnType<typeof setInterval>;
   renewing?: Promise<void>;
@@ -165,7 +166,7 @@ export class Studio {
           current: !!set?.approvedAt && r.createdAt >= set.approvedAt,
         }] : [];
       }),
-      job: job ? { kind: job.kind, pending: [...job.pending], failed: [...job.failed], startedAt: job.startedAt, done: job.done } : null,
+      job: job ? { kind: job.kind, pending: [...job.pending], failed: [...job.failed], startedAt: job.startedAt, done: job.done, ...(job.retry ? { retry: job.retry } : {}) } : null,
     };
   }
 
@@ -217,7 +218,10 @@ export class Studio {
       await this.startJob(id, "drawings", [...DRAWING_VIEWS, ...parts.map(partKey)], async job => {
         await this.drawViews(build, set, [...DRAWING_VIEWS], null, job);
         await this.drawParts(build, set, parts, null, job);
-      }, async () => { set = await this.store.createDrawingSet(id, configSignature(build.config)); });
+      }, async job => {
+        set = await this.store.createDrawingSet(id, configSignature(build.config));
+        job.retry = this.retryContext(job, set);
+      });
       return this.getBuild(id);
     });
   }
@@ -238,7 +242,57 @@ export class Studio {
       await this.startJob(id, "redraw", [...views, ...parts.map(partKey)], async job => {
         if (views.length) await this.drawViews(build, set, views, notes, job);
         if (parts.length) await this.drawParts(build, set, parts, notes, job);
-      }, () => this.store.updateDrawingSet(set.id, { notes }));
+      }, async job => {
+        await this.store.updateDrawingSet(set.id, { notes });
+        job.retry = this.retryContext(job, set);
+      });
+      return this.getBuild(id);
+    });
+  }
+
+  private retryContext(job: Job, set: DrawingSetRow): NonNullable<JobDto["retry"]> {
+    return { id: job.owner, setId: set.id, signature: set.configSignature, approval: set.approvedAt?.toISOString() ?? null, counts: {} };
+  }
+
+  async retryFailed(id: number, retryId: string, startedAt: string, items: string[], confirm: boolean): Promise<BuildDto> {
+    return this.withBuildLock(id, async () => {
+      const build = await this.requireBuild(id);
+      await this.assertIdle(id);
+      if (!confirm) throw new StudioError("Confirm that retrying may incur another AI charge.", 400, "RETRY_CONFIRM_REQUIRED");
+      const previous = await this.store.getJob(id);
+      const context = previous?.retry;
+      if (!previous?.done || !context || context.id !== retryId || previous.startedAt !== startedAt) {
+        throw new StudioError("The retry request is stale. Refresh the build.", 409, "RETRY_STALE");
+      }
+      const set = await this.requireSet(id);
+      if (set.id !== context.setId || configSignature(build.config) !== context.signature ||
+          set.configSignature !== context.signature || (set.approvedAt?.toISOString() ?? null) !== context.approval) {
+        throw new StudioError("The drawing set or approval has changed. Refresh the build.", 409, "RETRY_STALE");
+      }
+      const unique = [...new Set(items)];
+      if (!unique.length || unique.length !== items.length || unique.some(item => !previous.failed.some(f => f.item === item))) {
+        throw new StudioError("Select only failed items, once each.", 400, "RETRY_ITEMS");
+      }
+      const counts = { ...context.counts };
+      for (const item of unique) {
+        if ((counts[item] ?? 0) >= 2) throw new StudioError("This item has reached its two-retry limit.", 409, "RETRY_LIMIT");
+        counts[item] = (counts[item] ?? 0) + 1;
+      }
+      const retry = { ...context, id: randomUUID(), counts };
+      const retained = previous.failed.filter(f => !unique.includes(f.item));
+      if (previous.kind === "renders") {
+        if (!unique.every(item => (RENDER_ANGLES as readonly string[]).includes(item))) throw new StudioError("Invalid retry angle.", 400, "RETRY_ITEMS");
+        return this.renderLocked(id, unique as RenderAngle[], retry, retained);
+      }
+      if (set.status !== "draft") throw new StudioError("Reopen the drawings before retrying.", 409, "DRAWINGS_APPROVED");
+      const views = DRAWING_VIEWS.filter(view => unique.includes(view));
+      const parts = includedParts(build.config).filter(part => unique.includes(partKey(part)));
+      if (views.length + parts.length !== unique.length) throw new StudioError("Invalid retry drawing.", 400, "RETRY_ITEMS");
+      await this.assertBudget(unique.length);
+      await this.startJob(id, previous.kind, unique, async job => {
+        if (views.length) await this.drawViews(build, set, views, set.notes, job);
+        if (parts.length) await this.drawParts(build, set, parts, set.notes, job);
+      }, undefined, retry, retained);
       return this.getBuild(id);
     });
   }
@@ -283,6 +337,7 @@ export class Studio {
     const drawOne = async (view: DrawingView) => {
       const previous = notes ? await this.store.getDrawing(set.id, view) : null;
       await this.requireOwnership(job);
+      if (job.halt) throw new AiError(job.halt, 429, "AI_PAUSED");
       const result = await this.ai.image({
         signal: job.controller.signal,
         kind: "drawing",
@@ -310,6 +365,10 @@ export class Studio {
   private async drawParts(build: BuildRow, set: DrawingSetRow, parts: PartId[], notes: string | null, job: Job) {
     // Specs first (one cheap text call, cached): each drawing is told the spec's mounting-hole
     // count, so the drawing agrees with the number printed in its sheet's title block.
+    if (job.halt) {
+      for (const part of parts) await this.finishItem(job, partKey(part), job.halt, "AI_PAUSED");
+      return;
+    }
     const specs = await this.ensurePartSpecs(build, job);
     const queue = [...parts];
     const worker = async () => {
@@ -324,6 +383,7 @@ export class Studio {
         await this.runItem(job, key, async () => {
           const previous = notes ? await this.store.getDrawing(set.id, key) : null;
           await this.requireOwnership(job);
+          if (job.halt) throw new AiError(job.halt, 429, "AI_PAUSED");
           const result = await this.ai.image({
             signal: job.controller.signal,
             kind: "drawing",
@@ -390,7 +450,10 @@ export class Studio {
   // ─── Renders ──────────────────────────────────────────────────────────────
 
   async render(id: number, angles: RenderAngle[]): Promise<BuildDto> {
-    return this.withBuildLock(id, async () => {
+    return this.withBuildLock(id, () => this.renderLocked(id, angles));
+  }
+
+  private async renderLocked(id: number, angles: RenderAngle[], retry?: JobDto["retry"], retained: JobDto["failed"] = []): Promise<BuildDto> {
       const build = await this.requireBuild(id);
       await this.assertIdle(id);
       const set = await this.requireSet(id);
@@ -423,6 +486,7 @@ export class Studio {
               const current = angle;
               await this.runItem(job, current, async () => {
                 await this.requireOwnership(job);
+                if (job.halt) throw new AiError(job.halt, 429, "AI_PAUSED");
                 const result = await this.ai.image({
                   signal: job.controller.signal,
                   kind: "render",
@@ -440,9 +504,8 @@ export class Studio {
           };
           await this.settleWorkers([worker(), worker()]);
         }
-      });
+      }, undefined, retry ?? { id: randomUUID(), setId: set.id, signature: set.configSignature, approval: set.approvedAt?.toISOString() ?? null, counts: {} }, retained);
       return this.getBuild(id);
-    });
   }
 
   // ─── Export ───────────────────────────────────────────────────────────────
@@ -501,9 +564,9 @@ export class Studio {
     }
   }
 
-  private async startJob(id: number, kind: JobDto["kind"], items: string[], run: (job: Job) => Promise<void>, prepare?: () => Promise<void>) {
+  private async startJob(id: number, kind: JobDto["kind"], items: string[], run: (job: Job) => Promise<void>, prepare?: (job: Job) => Promise<void>, retry?: JobDto["retry"], retained: JobDto["failed"] = []) {
     const job: Job = {
-      buildId: id, owner: randomUUID(), controller: new AbortController(), kind, pending: [...items], failed: [], startedAt: new Date().toISOString(),
+      buildId: id, owner: randomUUID(), controller: new AbortController(), kind, pending: [...items], failed: retained.map(f => ({ ...f })), retry, startedAt: new Date().toISOString(),
       done: false, promise: Promise.resolve(), writes: Promise.resolve(),
     };
     // Atomic database ownership is established before any destructive preparation or AI work.
@@ -515,7 +578,10 @@ export class Studio {
     this.jobs.set(id, job);
     this.startHeartbeat(job);
     try {
-      if (prepare) await this.store.withOwnedJob(id, job.owner, prepare);
+      if (prepare) {
+        await this.store.withOwnedJob(id, job.owner, () => prepare(job));
+        await this.persistJob(job);
+      }
     } catch (error) {
       try {
         for (const item of [...job.pending]) await this.finishItem(job, item, message(error));
@@ -593,7 +659,7 @@ export class Studio {
   private snapshot(job: Job): JobDto {
     return {
       kind: job.kind, pending: [...job.pending], failed: job.failed.map(f => ({ ...f })),
-      startedAt: job.startedAt, done: job.done,
+      startedAt: job.startedAt, done: job.done, ...(job.retry ? { retry: job.retry } : {}),
     };
   }
 
@@ -617,21 +683,27 @@ export class Studio {
 
   private async runItem(job: Job, item: string, work: () => Promise<void>) {
     let failure: string | null = null;
+    let code: string | undefined;
+    if (job.halt) { await this.finishItem(job, item, job.halt, "AI_PAUSED"); return; }
     await this.requireOwnership(job);
     try {
       await work();
     } catch (error) {
       if (error instanceof JobOwnershipLostError || job.controller.signal.aborted) throw error;
       failure = message(error);
+      if (error instanceof AiError) {
+        code = error.code;
+        if (["AI_QUOTA", "AI_RATE_LIMIT", "AI_NOT_CONFIGURED"].includes(code)) job.halt = "Generation paused after a provider limit or configuration failure. Resolve the issue before retrying.";
+      }
       console.error(`[studio] ${job.kind} ${item} failed:`, failure);
     }
-    await this.finishItem(job, item, failure);
+    await this.finishItem(job, item, failure, code);
   }
 
-  private async finishItem(job: Job, item: string, error: string | null) {
+  private async finishItem(job: Job, item: string, error: string | null, code?: string) {
     if (!job.pending.includes(item)) return;
     job.pending = job.pending.filter(p => p !== item);
-    if (error) job.failed.push({ item, error });
+    if (error) job.failed.push({ item, error, ...(code ? { code } : {}) });
     await this.persistJob(job);
   }
 
