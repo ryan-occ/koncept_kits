@@ -1,3 +1,4 @@
+import type { AiControl, AiControlEvent } from "../shared/ai-control";
 import { fingerprint, ConfirmationError, type CostQuote } from "./ai-confirmation";
 import { BudgetError, evaluateBudget, BudgetPolicySchema, type BudgetPolicy } from "./ai-budget";
 import type { AiAttempt, AiAttemptResult } from "./ai-accounting";
@@ -109,6 +110,9 @@ export interface Store {
   getPartSpecs(buildId: number): Promise<PartSpecCache | null>;
   putPartSpecs(buildId: number, cache: PartSpecCache): Promise<void>;
 
+  getAiControl(): Promise<AiControl>;
+  listAiControlEvents(): Promise<AiControlEvent[]>;
+  changeAiControl(suspended: boolean, expectedRevision: number, reason: string): Promise<AiControl>;
   saveCostQuote(quote: CostQuote): Promise<void>;
   consumeCostQuote(id: string, fingerprint: string, policyHash: string): Promise<CostQuote | null>;
   getBudgetPolicy(): Promise<BudgetPolicy | null>;
@@ -135,6 +139,17 @@ export class MemoryStore implements Store {
   private buildLocks = new Set<number>();
   private favoriteVehicles = new Map<string, FavoriteVehicle>();
   private favoriteGroups = new Map<string, string>([["favorites", "Favorites"]]);
+  private aiControl: AiControl = { suspended: false, revision: 0, changedAt: null };
+  private aiControlEvents: AiControlEvent[] = [];
+  async getAiControl() { return structuredClone(this.aiControl); }
+  async listAiControlEvents() { return structuredClone(this.aiControlEvents.slice(-100).reverse()); }
+  async changeAiControl(suspended: boolean, expectedRevision: number, reason: string) {
+    if (expectedRevision !== this.aiControl.revision || suspended === this.aiControl.suspended) throw new ConfirmationError("Emergency control changed; refresh before trying again.");
+    this.aiControl = { suspended, revision: expectedRevision + 1, changedAt: new Date().toISOString() };
+    this.aiControlEvents.push({ ...this.aiControl, reason });
+    this.costQuotes.clear();
+    return structuredClone(this.aiControl);
+  }
   private costQuotes = new Map<string, CostQuote>();
   async saveCostQuote(quote: CostQuote) {
     for (const [id, q] of this.costQuotes) if (Date.parse(q.expiresAt) <= Date.now()) this.costQuotes.delete(id);
@@ -143,6 +158,7 @@ export class MemoryStore implements Store {
   }
   async consumeCostQuote(id: string, scope: string, policyHash: string) {
     const q = this.costQuotes.get(id);
+    if (q?.mode === "live" && (this.aiControl.suspended || q.controlRevision !== this.aiControl.revision)) return null;
     if (!q || Date.parse(q.expiresAt) <= Date.now() || q.fingerprint !== scope || q.policyHash !== policyHash || fingerprint(q.mode === "live" ? this.budgetPolicy : null) !== policyHash) return null;
     this.costQuotes.delete(id);
     return structuredClone(q);
@@ -155,6 +171,7 @@ export class MemoryStore implements Store {
     if (this.aiAttempts.has(attempt.id)) throw new Error("Duplicate AI attempt");
     if (attempt.outcome !== "pending") throw new Error("New AI attempt must be pending");
     const now = new Date();
+    if (attempt.mode === "live" && (this.aiControl.suspended || (attempt.controlRevision !== undefined && attempt.controlRevision !== this.aiControl.revision))) throw new BudgetError("AI_BUDGET_SUSPENDED", "Paid AI requests are suspended or authorization predates emergency control.");
     const quote = attempt.mode === "live" ? evaluateBudget(this.budgetPolicy, [...this.aiAttempts.values()], attempt, now) : undefined;
     if (attempt.authorizedPolicyHash && (fingerprint(this.budgetPolicy) !== attempt.authorizedPolicyHash || !quote || quote.ceilingMicros > attempt.authorizedCeilingMicros!)) throw new ConfirmationError("Pricing changed after confirmation.");
     this.aiAttempts.set(attempt.id, structuredClone({ ...attempt, ...quote, startedAt: now.toISOString() }));
@@ -379,6 +396,19 @@ CREATE TABLE IF NOT EXISTS renders (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS renders_build_set_idx ON renders (build_id, set_id, angle, created_at DESC);
+CREATE TABLE IF NOT EXISTS ai_control (
+  id INTEGER PRIMARY KEY CHECK (id=1),
+  suspended BOOLEAN NOT NULL DEFAULT false,
+  revision INTEGER NOT NULL DEFAULT 0,
+  changed_at TIMESTAMPTZ
+);
+INSERT INTO ai_control(id) VALUES(1) ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS ai_control_events (
+  revision INTEGER PRIMARY KEY,
+  suspended BOOLEAN NOT NULL,
+  changed_at TIMESTAMPTZ NOT NULL,
+  reason TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS ai_cost_quotes (
   id UUID PRIMARY KEY,
   expires_at TIMESTAMPTZ NOT NULL,
@@ -747,6 +777,28 @@ export class PostgresStore implements Store {
   async putPartSpecs(buildId: number, cache: PartSpecCache) {
     await this.q("UPDATE builds SET part_specs = $2 WHERE id = $1", [buildId, cache]);
   }
+  private controlFromRow(row: { suspended: boolean; revision: number; changed_at: Date | null }): AiControl {
+    if (!row || typeof row.suspended !== "boolean" || !Number.isSafeInteger(row.revision) || row.revision < 0 || (row.changed_at !== null && !(row.changed_at instanceof Date))) throw new Error("Emergency control unavailable");
+    return { suspended: row.suspended, revision: row.revision, changedAt: row.changed_at?.toISOString() ?? null };
+  }
+  async getAiControl() {
+    const [row] = await this.q("SELECT suspended, revision, changed_at FROM ai_control WHERE id=1");
+    return this.controlFromRow({ suspended: row?.suspended, revision: row?.revision, changed_at: row?.changed_at });
+  }
+  async listAiControlEvents(): Promise<AiControlEvent[]> {
+    const rows = await this.q("SELECT suspended, revision, changed_at, reason FROM ai_control_events ORDER BY revision DESC LIMIT 100");
+    return rows.map(row => ({ ...this.controlFromRow({ suspended: row.suspended, revision: row.revision, changed_at: row.changed_at }), reason: row.reason }));
+  }
+  async changeAiControl(suspended: boolean, expectedRevision: number, reason: string) {
+    return this.budgetTransaction(async client => {
+      const { rows } = await client.query("UPDATE ai_control SET suspended=$1, revision=revision+1, changed_at=clock_timestamp() WHERE id=1 AND revision=$2 AND suspended<>$1 RETURNING suspended,revision,changed_at", [suspended,expectedRevision]);
+      if (!rows.length) throw new ConfirmationError("Emergency control changed; refresh before trying again.");
+      const control = this.controlFromRow(rows[0]);
+      await client.query("INSERT INTO ai_control_events(revision,suspended,changed_at,reason) VALUES($1,$2,$3,$4)", [control.revision, suspended, control.changedAt, reason]);
+      await client.query("DELETE FROM ai_cost_quotes");
+      return control;
+    });
+  }
   async saveCostQuote(quote: CostQuote) {
     await this.budgetTransaction(async client => {
       await client.query("DELETE FROM ai_cost_quotes WHERE expires_at <= clock_timestamp()");
@@ -758,6 +810,9 @@ export class PostgresStore implements Store {
       const { rows } = await client.query("SELECT snapshot FROM ai_cost_quotes WHERE id=$1 AND consumed_at IS NULL AND expires_at > clock_timestamp() FOR UPDATE", [id]);
       const q = rows[0]?.snapshot as CostQuote | undefined;
       if (!q || q.fingerprint !== scope || q.policyHash !== policyHash) return null;
+      const { rows: controls } = await client.query("SELECT suspended, revision, changed_at FROM ai_control WHERE id=1");
+      const control = this.controlFromRow(controls[0]);
+      if (q.mode === "live" && (control.suspended || q.controlRevision !== control.revision)) return null;
       const { rows: policies } = await client.query("SELECT policy FROM ai_budget_policy WHERE id=1");
       if (fingerprint(q.mode === "live" ? policies[0]?.policy ?? null : null) !== policyHash) return null;
       await client.query("UPDATE ai_cost_quotes SET consumed_at=clock_timestamp() WHERE id=$1", [id]);
@@ -796,6 +851,9 @@ export class PostgresStore implements Store {
         const now = new Date(clock[0].now);
         let quote;
         if (attempt.mode === "live") {
+          const { rows: controls } = await client.query("SELECT suspended, revision, changed_at FROM ai_control WHERE id=1");
+          const control = this.controlFromRow(controls[0]);
+          if (control.suspended || (attempt.controlRevision !== undefined && attempt.controlRevision !== control.revision)) throw new BudgetError("AI_BUDGET_SUSPENDED", "Paid AI requests are suspended or authorization predates emergency control.");
           const { rows: policies } = await client.query("SELECT policy FROM ai_budget_policy WHERE id = 1");
           const month = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
           const { rows } = await client.query("SELECT snapshot FROM ai_attempts WHERE started_at >= $1 OR snapshot->>'outcome' IN ('pending', 'uncertain')", [month]);

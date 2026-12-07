@@ -28,7 +28,7 @@ export type BudgetPolicy = z.infer<typeof BudgetPolicySchema>;
 export type BudgetQuote = { ceilingMicros: number; pricingVerifiedAt: string; pricingSource: string };
 export class BudgetError extends Error {
   readonly status = 503;
-  constructor(readonly code: "AI_BUDGET_UNCONFIGURED" | "AI_BUDGET_EXCEEDED" | "AI_BUDGET_UNKNOWN" | "AI_BUDGET_UNAVAILABLE", message: string) { super(message); }
+  constructor(readonly code: "AI_BUDGET_UNCONFIGURED" | "AI_BUDGET_EXCEEDED" | "AI_BUDGET_UNKNOWN" | "AI_BUDGET_UNAVAILABLE" | "AI_BUDGET_SUSPENDED", message: string) { super(message); }
 }
 export interface BudgetStore {
   getBudgetPolicy(): Promise<BudgetPolicy | null>;
