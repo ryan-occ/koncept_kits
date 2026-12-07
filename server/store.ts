@@ -1,3 +1,4 @@
+import type { AiAttempt, AiAttemptResult } from "./ai-accounting";
 /**
  * Persistence for a single-user studio: builds, one current drawing set per
  * build (with per-view revisions), renders, cached part specs and image usage.
@@ -106,6 +107,9 @@ export interface Store {
   getPartSpecs(buildId: number): Promise<PartSpecCache | null>;
   putPartSpecs(buildId: number, cache: PartSpecCache): Promise<void>;
 
+  beginAiAttempt(attempt: AiAttempt): Promise<void>;
+  finishAiAttempt(id: string, result: AiAttemptResult): Promise<void>;
+  listAiAttempts(since: Date): Promise<AiAttempt[]>;
   recordUsage(kind: "drawing" | "render" | "spec" | "research", inputTokens: number, outputTokens: number): Promise<void>;
   imagesSince(since: Date): Promise<number>;
 }
@@ -125,6 +129,10 @@ export class MemoryStore implements Store {
   private buildLocks = new Set<number>();
   private favoriteVehicles = new Map<string, FavoriteVehicle>();
   private favoriteGroups = new Map<string, string>([["favorites", "Favorites"]]);
+  private aiAttempts = new Map<string, AiAttempt>();
+  async beginAiAttempt(attempt: AiAttempt) { if (this.aiAttempts.has(attempt.id)) throw new Error("Duplicate AI attempt"); this.aiAttempts.set(attempt.id, structuredClone(attempt)); }
+  async finishAiAttempt(id: string, result: AiAttemptResult) { const prior = this.aiAttempts.get(id); if (!prior || prior.outcome !== "pending") throw new Error("AI attempt not pending"); this.aiAttempts.set(id, structuredClone({ ...prior, ...result })); }
+  async listAiAttempts(since: Date) { return [...this.aiAttempts.values()].filter(a => new Date(a.startedAt) >= since).map(a => structuredClone(a)); }
   private usage: Array<{ kind: string; at: Date }> = [];
 
   constructor(private readonly leaseMs = JOB_LEASE_MS, private readonly now = Date.now) {}
@@ -335,6 +343,12 @@ CREATE TABLE IF NOT EXISTS renders (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS renders_build_set_idx ON renders (build_id, set_id, angle, created_at DESC);
+CREATE TABLE IF NOT EXISTS ai_attempts (
+  id UUID PRIMARY KEY,
+  started_at TIMESTAMPTZ NOT NULL,
+  snapshot JSONB NOT NULL CHECK (jsonb_typeof(snapshot) = 'object')
+);
+CREATE INDEX IF NOT EXISTS ai_attempts_started_idx ON ai_attempts (started_at);
 CREATE TABLE IF NOT EXISTS ai_usage (
   id SERIAL PRIMARY KEY,
   kind TEXT NOT NULL,
@@ -678,6 +692,17 @@ export class PostgresStore implements Store {
   }
   async putPartSpecs(buildId: number, cache: PartSpecCache) {
     await this.q("UPDATE builds SET part_specs = $2 WHERE id = $1", [buildId, cache]);
+  }
+  async beginAiAttempt(attempt: AiAttempt) {
+    await this.q("INSERT INTO ai_attempts (id, started_at, snapshot) VALUES ($1, $2, $3::jsonb)", [attempt.id, attempt.startedAt, JSON.stringify(attempt)]);
+  }
+  async finishAiAttempt(id: string, result: AiAttemptResult) {
+    const rows = await this.q("UPDATE ai_attempts SET snapshot = snapshot || $2::jsonb WHERE id = $1 AND snapshot->>'outcome' = 'pending' RETURNING id", [id, JSON.stringify(result)]);
+    if (rows.length !== 1) throw new Error("AI attempt not pending");
+  }
+  async listAiAttempts(since: Date): Promise<AiAttempt[]> {
+    const rows = await this.q("SELECT snapshot FROM ai_attempts WHERE started_at >= $1 ORDER BY started_at, id", [since]);
+    return rows.map(row => row.snapshot as AiAttempt);
   }
   async recordUsage(kind: "drawing" | "render" | "spec" | "research", inputTokens: number, outputTokens: number) {
     await this.q("INSERT INTO ai_usage (kind, input_tokens, output_tokens) VALUES ($1, $2, $3)", [kind, inputTokens, outputTokens]);
