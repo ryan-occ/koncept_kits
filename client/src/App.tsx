@@ -191,7 +191,7 @@ export function App() {
         return pendingPatch.current ? { ...next, name: current.name, config: current.config } : next;
       });
       setSaving("saved");
-      void refreshList();
+      void refreshList().catch(() => {});
       return next;
     } catch (e) {
       setSaving("idle");
@@ -201,7 +201,7 @@ export function App() {
   }, [build, refreshList]);
 
   const queueSave = (patch: { name?: string; config?: BuildConfig }) => {
-    if (!build) return;
+    if (!build || jobRunning || connectionLost || actionLock.current) return;
     const name = patch.name !== undefined
       ? patch.name
       : patch.config
@@ -221,8 +221,9 @@ export function App() {
 
   // Sequential GET polling: no overlapping requests and no generation replay.
   const jobRunning = !!build?.job && !build.job.done;
+  const needsPolling = jobRunning || connectionLost;
   useEffect(() => {
-    if ((!jobRunning && !connectionLost) || !build) return;
+    if (!needsPolling || !build) return;
     const id = build.id;
     const token = selection.current;
     let cancelled = false;
@@ -233,6 +234,7 @@ export function App() {
         if (cancelled || token !== selection.current) return;
         setBuild(current => current?.id === id ? next : current);
         setConnectionLost(false);
+        setError(null);
         if (!next.job || next.job.done) {
           void refreshList().catch(() => {});
           return;
@@ -245,7 +247,7 @@ export function App() {
     };
     timer = window.setTimeout(poll, 2000);
     return () => { cancelled = true; if (timer !== undefined) window.clearTimeout(timer); };
-  }, [jobRunning, connectionLost, build?.id, refreshList]);
+  }, [needsPolling, build?.id, refreshList]);
 
   /** Runs an action after saving pending edits; shows its error in the banner. */
   const act = async (fn: (id: number) => Promise<BuildDto>) => {
@@ -272,12 +274,16 @@ export function App() {
   };
 
   const newBuild = async () => {
+    if (actionLock.current) return;
+    const token = ++selection.current;
     setError(null);
+    setConnectionLost(false);
     try {
       await flush();
       const config = defaultConfig();
       const created = await api.createBuild(defaultBuildName(config), config);
       await refreshList();
+      if (token !== selection.current) return;
       setBuild(created);
       setStep("build");
     } catch (e) {
@@ -290,9 +296,11 @@ export function App() {
    * so offer to verify it first. Declining goes back to the Build step, where the profile card is.
    */
   const generateDrawings = async () => {
-    if (!build) return;
+    if (!build || actionLock.current || connectionLost) return;
+    const token = selection.current;
     const { make, model, year } = build.config;
     const profile = await api.vehicleProfile({ make, model, year }).catch(() => null);
+    if (token !== selection.current) return;
     if (profile?.status !== "verified" && !window.confirm(
       `The ${year} ${make} ${model} has no verified vehicle profile yet. Drawings, part sizes and fit checks are more accurate ` +
       `once the car is researched and verified (Build step, Vehicle profile).\n\nGenerate drawings anyway?`,
@@ -305,12 +313,14 @@ export function App() {
 
   /** Copies the car and kit settings into a new build, so a variation doesn't mean re-entering everything. */
   const duplicateBuild = async () => {
-    if (!build) return;
+    if (!build || actionLock.current) return;
+    const token = ++selection.current;
     setError(null);
     try {
       await flush();
       const copy = await api.duplicateBuild(build.id);
       await refreshList();
+      if (token !== selection.current) return;
       setBuild(copy);
       setStep("build");
     } catch (e) {
@@ -322,6 +332,8 @@ export function App() {
     if (!build || !window.confirm(`Delete "${build.name}" with its drawings and renders? This can't be undone.`)) return;
     try {
       await api.deleteBuild(build.id);
+      ++selection.current;
+      setConnectionLost(false);
       pendingPatch.current = null;
       setBuild(null);
       const list = await refreshList();
@@ -435,6 +447,7 @@ export function App() {
             )}
             {step === "drawings" && (
               <DrawingsStep
+                key={build.id}
                 build={build}
                 blocked={locked}
                 usage={usage}
