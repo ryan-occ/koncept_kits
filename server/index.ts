@@ -19,6 +19,7 @@ async function main() {
   });
   const store = createStore(env.databaseUrl);
   await store.init();
+  if (env.aiMode === "live" && store.kind !== "postgres") throw new Error("Live AI requires persistent PostgreSQL budget accounting.");
   const ai = createAiProvider(store);
   const vehicleStore = createVehicleStore(env.databaseUrl);
   await vehicleStore.init();
