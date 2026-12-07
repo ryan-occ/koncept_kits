@@ -1,3 +1,4 @@
+import { summarizeAttempts } from "./ai-accounting";
 /**
  * The drawing-first workflow:
  *
@@ -85,6 +86,11 @@ export class Studio {
   }
 
   // ─── Queries ──────────────────────────────────────────────────────────────
+
+  async usageAccounting() {
+    const since = startOfUtcDay();
+    return { ...summarizeAttempts(await this.store.listAiAttempts(since)), since: since.toISOString(), storage: this.store.kind, coverage: "recorded_attempts_only" };
+  }
 
   async usage(): Promise<UsageDto> {
     return {
