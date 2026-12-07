@@ -12,6 +12,9 @@ export interface AiAttemptResult {
   errorCode: string | null;
 }
 export interface AiAttempt extends Partial<BudgetQuote> {
+  quoteId?: string;
+  authorizedPolicyHash?: string;
+  authorizedCeilingMicros?: number;
   id: string;
   operation: AiOperation;
   endpoint: "images.generate" | "images.edit" | "chat.completions" | "responses";
