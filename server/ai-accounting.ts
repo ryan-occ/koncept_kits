@@ -45,6 +45,8 @@ export function summarizeAttempts(attempts: AiAttempt[]) {
       confirmedOutputTokens: items.filter(a => a.mode === "live").reduce((n, a) => n + (a.outputTokens ?? 0), 0),
       unknownUsage: items.filter(a => a.mode === "live" && (a.inputTokens === null || a.outputTokens === null)).length,
       mockAttempts: items.filter(a => a.mode === "mock").length,
+      confirmedWebSearchCalls: items.filter(a => a.mode === "live").reduce((n, a) => n + (a.webSearchCalls ?? 0), 0),
+      pending: items.filter(a => a.outcome === "pending").length,
       confirmedChargesUsd: null,
       estimatedChargesUsd: null,
       unknownChargeAttempts: items.filter(a => a.mode === "live").length,
@@ -68,7 +70,7 @@ export async function accountAttempt<T>(ledger: AiLedger | undefined, meta: Atte
     const knownRejection = [400, 401, 402, 403, 404, 422, 429].includes(e?.status ?? 0) ||
       ["AI_NOT_CONFIGURED", "AI_QUOTA", "AI_RATE_LIMIT", "AI_BLOCKED"].includes(e?.code ?? "");
     await ledger.finishAiAttempt(id, {
-      outcome: knownRejection ? "failed" : "uncertain", finishedAt: new Date().toISOString(),
+      outcome: knownRejection || usage.inputTokens != null || usage.outputTokens != null ? "failed" : "uncertain", finishedAt: new Date().toISOString(),
       inputTokens: tokenCount(usage.inputTokens), outputTokens: tokenCount(usage.outputTokens),
       webSearchCalls: tokenCount(usage.webSearchCalls), errorCode: typeof e?.code === "string" && /^AI_[A-Z_]+$/.test(e.code) ? e.code : "AI_REQUEST_FAILED",
     });
