@@ -49,6 +49,7 @@ export function App() {
   const [submitting, setSubmitting] = useState(false);
   const actionLock = useRef(false);
   const selection = useRef(0);
+  const [opening, setOpening] = useState(false);
   const pendingPatch = useRef<{ name?: string; config?: BuildConfig } | null>(null);
   const saveTimer = useRef<number | null>(null);
 
@@ -61,6 +62,7 @@ export function App() {
 
   const open = useCallback(async (id: number) => {
     const token = ++selection.current;
+    setOpening(true);
     setError(null);
     setConnectionLost(false);
     try {
@@ -70,7 +72,7 @@ export function App() {
       setStep(initialStep(next));
     } catch (e) {
       if (token === selection.current) setError(errorText(e));
-    }
+    } finally { if (token === selection.current) setOpening(false); }
   }, []);
 
   useEffect(() => {
@@ -201,7 +203,7 @@ export function App() {
   }, [build, refreshList]);
 
   const queueSave = (patch: { name?: string; config?: BuildConfig }) => {
-    if (!build || jobRunning || connectionLost || actionLock.current) return;
+    if (!build || opening || jobRunning || connectionLost || actionLock.current) return;
     const name = patch.name !== undefined
       ? patch.name
       : patch.config
@@ -221,7 +223,7 @@ export function App() {
 
   // Sequential GET polling: no overlapping requests and no generation replay.
   const jobRunning = !!build?.job && !build.job.done;
-  const needsPolling = jobRunning || connectionLost;
+  const needsPolling = !opening && (jobRunning || connectionLost);
   useEffect(() => {
     if (!needsPolling || !build) return;
     const id = build.id;
@@ -234,7 +236,6 @@ export function App() {
         if (cancelled || token !== selection.current) return;
         setBuild(current => current?.id === id ? next : current);
         setConnectionLost(false);
-        setError(null);
         if (!next.job || next.job.done) {
           void refreshList().catch(() => {});
           return;
@@ -251,7 +252,7 @@ export function App() {
 
   /** Runs an action after saving pending edits; shows its error in the banner. */
   const act = async (fn: (id: number) => Promise<BuildDto>) => {
-    if (!build || actionLock.current || connectionLost) return;
+    if (!build || opening || actionLock.current || connectionLost) return;
     actionLock.current = true;
     setSubmitting(true);
     const token = selection.current;
@@ -274,7 +275,7 @@ export function App() {
   };
 
   const newBuild = async () => {
-    if (actionLock.current) return;
+    if (actionLock.current || opening) return;
     const token = ++selection.current;
     setError(null);
     setConnectionLost(false);
@@ -313,7 +314,7 @@ export function App() {
 
   /** Copies the car and kit settings into a new build, so a variation doesn't mean re-entering everything. */
   const duplicateBuild = async () => {
-    if (!build || actionLock.current) return;
+    if (!build || opening || actionLock.current) return;
     const token = ++selection.current;
     setError(null);
     try {
@@ -343,7 +344,7 @@ export function App() {
     }
   };
 
-  const locked = jobRunning || connectionLost || submitting;
+  const locked = opening || jobRunning || connectionLost || submitting;
   const stepEnabled = (id: Step) => id === "build" || id === "drawings" || approvedAndCurrent(build);
   const stepDone = (id: Step) =>
     (id === "build" && !!build?.drawingSet) ||
