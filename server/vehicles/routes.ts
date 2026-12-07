@@ -23,11 +23,12 @@ function id(req: Request, param = "id"): number {
   return value;
 }
 
-export function vehiclesRouter(library: VehicleLibrary) {
+type ConfirmVehicle = <T>(action: "catalog" | "research" | "refresh", payload: unknown, req: Request, work: () => Promise<T>) => Promise<T>;
+export function vehiclesRouter(library: VehicleLibrary, confirm: ConfirmVehicle = async (_action, _payload, _req, work) => work()) {
   const router = express.Router();
 
   router.get("/catalog", wrap(async (_req, res) => res.json(await library.catalog())));
-  router.post("/catalog", wrap(async (req, res) => res.status(201).json(await library.addCar(VehicleRefSchema.parse(req.body)))));
+  router.post("/catalog", wrap(async (req, res) => res.status(201).json(await confirm("catalog", VehicleRefSchema.parse(req.body), req, () => library.addCar(VehicleRefSchema.parse(req.body))))));
   router.post("/sync", wrap(async (_req, res) => {
     void library.syncNow();
     res.status(202).json(await library.catalog());
@@ -38,8 +39,8 @@ export function vehiclesRouter(library: VehicleLibrary) {
     res.setHeader("Cache-Control", "no-store");
     res.json(await library.findProfile(ProfileQuery.parse(req.query)));
   }));
-  router.post("/research", wrap(async (req, res) => res.status(202).json(await library.startResearch(VehicleRefSchema.parse(req.body)))));
-  router.post("/profiles/:id/refresh", wrap(async (req, res) => res.status(202).json(await library.refresh(id(req)))));
+  router.post("/research", wrap(async (req, res) => res.status(202).json(await confirm("research", VehicleRefSchema.parse(req.body), req, () => library.startResearch(VehicleRefSchema.parse(req.body))))));
+  router.post("/profiles/:id/refresh", wrap(async (req, res) => res.status(202).json(await confirm("refresh", id(req), req, () => library.refresh(id(req))))));
   router.put("/profiles/:id", wrap(async (req, res) => res.json(await library.edit(id(req), VehicleProfileEditSchema.parse(req.body)))));
   router.post("/profiles/:id/verify", wrap(async (req, res) => res.json(await library.verify(id(req)))));
   router.delete("/profiles/:id", wrap(async (req, res) => {

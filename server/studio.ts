@@ -1,3 +1,4 @@
+import { makeCostQuote, withCostConfirmation, type PlannedItem } from "./ai-confirmation";
 import { summarizeAttempts } from "./ai-accounting";
 /**
  * The drawing-first workflow:
@@ -214,8 +215,36 @@ export class Studio {
    * Fresh drawing set for the current config: the 4 whole-car views, then one
    * close-up per included kit part. Replaces any previous set and its renders.
    */
-  async generateDrawings(id: number): Promise<BuildDto> {
+  private async costScope(id: number, action: string, payload: unknown) {
+    const build = await this.requireBuild(id);
+    const set = await this.store.getDrawingSet(id);
+    const job = await this.store.getJob(id);
+    return { id, action, payload, config: build.config, updatedAt: build.updatedAt.toISOString(),
+      set: set ? { id: set.id, signature: set.configSignature, status: set.status, approval: set.approvedAt?.toISOString() ?? null, notes: set.notes } : null,
+      job: job ? { startedAt: job.startedAt, done: job.done, retry: job.retry } : null };
+  }
+
+  async estimateCost(id: number, action: "drawings" | "redraw" | "retry" | "renders" | "export", payload: { views?: DrawingKey[]; notes?: string; items?: string[]; angles?: RenderAngle[]; retryId?: string; startedAt?: string; confirm?: boolean }) {
     return this.withBuildLock(id, async () => {
+      await this.assertIdle(id);
+      const build = await this.requireBuild(id);
+      const parts = includedParts(build.config);
+      const plan: PlannedItem[] = [];
+      const previous = await this.store.getJob(id);
+      const render = action === "renders" || (action === "retry" && previous?.kind === "renders");
+      const keys = action === "drawings" ? [...DRAWING_VIEWS, ...parts.map(partKey)] : action === "redraw" ? payload.views ?? [] : action === "retry" ? payload.items ?? [] : action === "renders" ? payload.angles ?? [] : [];
+      if (keys.length) plan.push({ operation: render ? "render" : "drawing", model: env.imageModel, endpoints: ["images.generate", "images.edit"], count: new Set(keys).size });
+      if (action === "export" || (!render && keys.some(k => k.startsWith("part:")))) plan.push({ operation: "spec", model: env.textModel, endpoints: ["chat.completions"], count: 1 });
+      return makeCostQuote(this.store, this.ai.mode, await this.costScope(id, action, payload), plan);
+    });
+  }
+
+  private async confirmedCost<T>(id: number, action: string, payload: unknown, quoteId: string | undefined, work: () => Promise<T>) {
+    return withCostConfirmation(this.store, this.ai.mode, quoteId, await this.costScope(id, action, payload), work);
+  }
+
+  async generateDrawings(id: number, quoteId?: string): Promise<BuildDto> {
+    return this.withBuildLock(id, () => this.confirmedCost(id, "drawings", {}, quoteId, async () => {
       const build = await this.requireBuild(id);
       await this.assertIdle(id);
       const parts = includedParts(build.config);
@@ -229,11 +258,11 @@ export class Studio {
         job.retry = this.retryContext(job, set);
       });
       return this.getBuild(id);
-    });
+    }));
   }
 
-  async redraw(id: number, keys: DrawingKey[], notes: string): Promise<BuildDto> {
-    return this.withBuildLock(id, async () => {
+  async redraw(id: number, keys: DrawingKey[], notes: string, quoteId?: string): Promise<BuildDto> {
+    return this.withBuildLock(id, () => this.confirmedCost(id, "redraw", { views: keys, notes }, quoteId, async () => {
       const build = await this.requireBuild(id);
       await this.assertIdle(id);
       const set = await this.requireSet(id);
@@ -253,15 +282,15 @@ export class Studio {
         job.retry = this.retryContext(job, set);
       });
       return this.getBuild(id);
-    });
+    }));
   }
 
   private retryContext(job: Job, set: DrawingSetRow): NonNullable<JobDto["retry"]> {
     return { id: job.owner, setId: set.id, signature: set.configSignature, approval: set.approvedAt?.toISOString() ?? null, counts: {} };
   }
 
-  async retryFailed(id: number, retryId: string, startedAt: string, items: string[], confirm: boolean): Promise<BuildDto> {
-    return this.withBuildLock(id, async () => {
+  async retryFailed(id: number, retryId: string, startedAt: string, items: string[], confirm: boolean, quoteId?: string): Promise<BuildDto> {
+    return this.withBuildLock(id, () => this.confirmedCost(id, "retry", { retryId, startedAt, items, confirm }, quoteId, async () => {
       const build = await this.requireBuild(id);
       await this.assertIdle(id);
       if (!confirm) throw new StudioError("Confirm that retrying may incur another AI charge.", 400, "RETRY_CONFIRM_REQUIRED");
@@ -300,7 +329,7 @@ export class Studio {
         if (parts.length) await this.drawParts(build, set, parts, previous.kind === "drawings" ? null : set.notes, job);
       }, undefined, retry, retained);
       return this.getBuild(id);
-    });
+    }));
   }
 
   async approve(id: number): Promise<BuildDto> {
@@ -462,8 +491,8 @@ export class Studio {
 
   // ─── Renders ──────────────────────────────────────────────────────────────
 
-  async render(id: number, angles: RenderAngle[]): Promise<BuildDto> {
-    return this.withBuildLock(id, () => this.renderLocked(id, angles));
+  async render(id: number, angles: RenderAngle[], quoteId?: string): Promise<BuildDto> {
+    return this.withBuildLock(id, () => this.confirmedCost(id, "renders", { angles }, quoteId, () => this.renderLocked(id, angles)));
   }
 
   private async renderLocked(id: number, angles: RenderAngle[], retry?: JobDto["retry"], retained: JobDto["failed"] = []): Promise<BuildDto> {
@@ -523,8 +552,8 @@ export class Studio {
 
   // ─── Export ───────────────────────────────────────────────────────────────
 
-  async exportBuild(id: number): Promise<{ filename: string; zip: Buffer }> {
-    return this.withBuildLock(id, async () => {
+  async exportBuild(id: number, quoteId?: string): Promise<{ filename: string; zip: Buffer }> {
+    return this.withBuildLock(id, () => this.confirmedCost(id, "export", {}, quoteId, async () => {
       const build = await this.requireBuild(id);
       await this.assertIdle(id);
       const set = await this.requireSet(id);
@@ -556,7 +585,7 @@ export class Studio {
         vehicle: await this.vehicleFacts(build.config),
       });
       return { filename: `${slug(build.name)}-production.zip`, zip };
-    });
+    }));
   }
 
   // ─── Jobs ─────────────────────────────────────────────────────────────────
@@ -706,7 +735,7 @@ export class Studio {
       failure = message(error);
       if (error instanceof AiError) {
         code = error.code;
-        if ((["AI_QUOTA", "AI_RATE_LIMIT", "AI_NOT_CONFIGURED", "AI_ACCOUNTING_UNAVAILABLE"].includes(code) || code.startsWith("AI_BUDGET_"))) job.halt = "Generation paused after a provider limit or configuration failure. Resolve the issue before retrying.";
+        if ((["AI_QUOTA", "AI_RATE_LIMIT", "AI_NOT_CONFIGURED", "AI_ACCOUNTING_UNAVAILABLE"].includes(code) || code.startsWith("AI_BUDGET_") || code === "AI_CONFIRMATION_REQUIRED")) job.halt = "Generation paused after a provider limit or configuration failure. Resolve the issue before retrying.";
       }
       console.error(`[studio] ${job.kind} ${item} failed:`, failure);
     }

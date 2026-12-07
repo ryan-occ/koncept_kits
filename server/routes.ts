@@ -1,3 +1,7 @@
+import { ConfirmationError, makeCostQuote, withCostConfirmation, type PlannedItem } from "./ai-confirmation";
+import { BudgetError } from "./ai-budget";
+import { env } from "./env";
+import { VehicleRefSchema } from "../shared/schemas";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { z } from "zod";
 import { AiError } from "./ai";
@@ -254,14 +258,21 @@ export function apiRouter(studio: Studio, library?: VehicleLibrary, paintLibrary
     res.status(204).end();
   }));
 
-  router.post("/builds/:id/drawings", wrap(async (req, res) => res.status(202).json(await studio.generateDrawings(id(req)))));
+  const quoteId = (req: Request) => z.string().uuid().optional().parse(req.get("X-Cost-Quote"));
+  router.post("/builds/:id/cost-estimate", wrap(async (req, res) => {
+    const body = z.object({ action: z.enum(["drawings","redraw","retry","renders","export"]), payload: z.unknown() }).strict().parse(req.body);
+    const payload = body.action === "redraw" ? RedrawBody.parse(body.payload) : body.action === "retry" ? RetryBody.parse(body.payload) : body.action === "renders" ? RenderBody.parse(body.payload) : z.object({}).strict().parse(body.payload);
+    res.setHeader("Cache-Control", "no-store");
+    res.json(await studio.estimateCost(id(req), body.action, payload));
+  }));
+  router.post("/builds/:id/drawings", wrap(async (req, res) => res.status(202).json(await studio.generateDrawings(id(req), quoteId(req)))));
   router.post("/builds/:id/drawings/redraw", wrap(async (req, res) => {
     const body = RedrawBody.parse(req.body);
-    res.status(202).json(await studio.redraw(id(req), body.views, body.notes));
+    res.status(202).json(await studio.redraw(id(req), body.views, body.notes, quoteId(req)));
   }));
   router.post("/builds/:id/jobs/retry", wrap(async (req, res) => {
     const body = RetryBody.parse(req.body);
-    res.status(202).json(await studio.retryFailed(id(req), body.retryId, body.startedAt, body.items, body.confirm));
+    res.status(202).json(await studio.retryFailed(id(req), body.retryId, body.startedAt, body.items, body.confirm, quoteId(req)));
   }));
   router.post("/builds/:id/drawings/approve", wrap(async (req, res) => res.json(await studio.approve(id(req)))));
   router.post("/builds/:id/drawings/reopen", wrap(async (req, res) => res.json(await studio.reopen(id(req)))));
@@ -286,7 +297,7 @@ export function apiRouter(studio: Studio, library?: VehicleLibrary, paintLibrary
 
   router.post("/builds/:id/renders", wrap(async (req, res) => {
     const body = RenderBody.parse(req.body);
-    res.status(202).json(await studio.render(id(req), body.angles));
+    res.status(202).json(await studio.render(id(req), body.angles, quoteId(req)));
   }));
   router.get("/renders/:id", wrap(async (req, res) => {
     const render = await studio.store.getRender(id(req));
@@ -295,13 +306,29 @@ export function apiRouter(studio: Studio, library?: VehicleLibrary, paintLibrary
   }));
 
   router.get("/builds/:id/export", wrap(async (req, res) => {
-    const { filename, zip } = await studio.exportBuild(id(req));
+    const { filename, zip } = await studio.exportBuild(id(req), quoteId(req));
     res.setHeader("Content-Type", "application/zip");
     res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
     res.send(zip);
   }));
 
-  if (library) router.use("/vehicles", vehiclesRouter(library));
+  if (library) {
+    const researchPlan: PlannedItem[] = [{ operation: "research", model: env.textModel, endpoints: ["responses"], count: 1 }, { operation: "research", model: env.textModel, endpoints: ["chat.completions"], count: 1 }];
+    const vehicleScope = async (action: string, payload: unknown) => {
+      if (action === "refresh") {
+        const profile = await library.store.getProfile(z.number().int().positive().parse(payload));
+        if (!profile) throw new StudioError("Vehicle profile not found.", 404, "NOT_FOUND");
+        return { action, profile: { ...profile, checkedAt: profile.checkedAt?.toISOString() ?? null } };
+      }
+      return { action, car: VehicleRefSchema.parse(payload) };
+    };
+    router.post("/vehicles/cost-estimate", wrap(async (req, res) => {
+      const body = z.object({ action: z.enum(["research","refresh","catalog"]), payload: z.unknown() }).strict().parse(req.body);
+      res.setHeader("Cache-Control", "no-store");
+      res.json(await makeCostQuote(studio.store, studio.ai.mode, await vehicleScope(body.action, body.payload), researchPlan));
+    }));
+    router.use("/vehicles", vehiclesRouter(library, async (action, payload, req, work) => withCostConfirmation(studio.store, studio.ai.mode, quoteId(req), await vehicleScope(action, payload), work)));
+  }
 
   router.use((_req, res) => { res.status(404).json({ error: "Not found.", code: "NOT_FOUND" }); });
   router.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
@@ -313,7 +340,7 @@ export function apiRouter(studio: Studio, library?: VehicleLibrary, paintLibrary
       res.status(413).json({ error: "That upload is too large.", code: "TOO_LARGE" });
     } else if (isBodyParserError(error, "entity.parse.failed")) {
       res.status(400).json({ error: "The request body is not valid JSON.", code: "INVALID_JSON" });
-    } else if (error instanceof StudioError || error instanceof AiError) {
+    } else if (error instanceof StudioError || error instanceof AiError || error instanceof ConfirmationError || error instanceof BudgetError) {
       res.status(error.status).json({ error: error.message, code: error.code });
     } else {
       console.error("[api] unexpected error", error);

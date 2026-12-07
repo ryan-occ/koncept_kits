@@ -1,3 +1,4 @@
+import { makeCostQuote, withCostConfirmation } from "./ai-confirmation";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import express from "express";
 import request from "supertest";
@@ -72,6 +73,17 @@ describe("AI accounting", () => {
       sdk.chat.mockResolvedValue({ choices: [{ message: { content: "{}" } }], usage: { prompt_tokens: 3, completion_tokens: 5 } });
       sdk.responses.mockRejectedValueOnce(Object.assign(new Error("unsupported"), { status: 400 }));
       sdk.responses.mockResolvedValueOnce({ output_text: "{}", output: [{ type: "web_search_call" }], usage: { input_tokens: 10, output_tokens: 2 } });
+      await expect(ai.image({ kind: "drawing", prompt: "test", quality: "low" })).rejects.toMatchObject({ code: "AI_CONFIRMATION_REQUIRED" });
+      expect(sdk.generate).not.toHaveBeenCalled();
+      const scope = { fixture: "sdk-accounting" };
+      const quote = await makeCostQuote(store, "live", scope, [
+        { operation: "drawing", model: env.imageModel, endpoints: ["images.generate"], count: 1 },
+        { operation: "render", model: env.imageModel, endpoints: ["images.edit"], count: 1 },
+        { operation: "spec", model: env.textModel, endpoints: ["chat.completions"], count: 2 },
+        { operation: "research", model: env.textModel, endpoints: ["responses"], count: 2 },
+        { operation: "research", model: env.textModel, endpoints: ["chat.completions"], count: 1 },
+      ]);
+      await withCostConfirmation(store, "live", quote.id, scope, async () => {
       await ai.image({ kind: "drawing", prompt: "test", quality: "low" });
       await ai.image({ kind: "render", prompt: "test", quality: "low", conditioning: [{ data: Buffer.from("a"), mime: "image/png", role: "base", label: "test", directive: "test" }] });
       await ai.json("spec");
@@ -79,6 +91,7 @@ describe("AI accounting", () => {
       expect((await ai.research!("search")).webSearch).toBe(true);
       sdk.chat.mockResolvedValueOnce({ choices: [{ message: { content: "invalid" } }], usage: { prompt_tokens: 11, completion_tokens: 6 } });
       await expect(ai.json("invalid")).rejects.toThrow();
+      });
       const rows = await store.listAiAttempts(since);
       expect(rows).toHaveLength(7);
       expect(rows).toEqual(expect.arrayContaining([
