@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { RENDER_ANGLES, RENDER_ANGLE_LABELS, type BuildDto, type RenderAngle } from "../../../shared/types";
 
-export function RendersStep({ build, onRender, onNext }: {
+export function RendersStep({ build, blocked = false, onRender, onNext }: {
   build: BuildDto;
+  blocked?: boolean;
   onRender: (angles: RenderAngle[]) => Promise<unknown>;
   onNext: () => void;
 }) {
@@ -10,7 +11,7 @@ export function RendersStep({ build, onRender, onNext }: {
   const [selected, setSelected] = useState<RenderAngle[]>(missing.length ? missing : ["front-three-quarter"]);
   const [busy, setBusy] = useState(false);
   const job = build.job?.kind === "renders" ? build.job : null;
-  const running = !!build.job && !build.job.done;
+  const running = blocked || (!!build.job && !build.job.done);
 
   const toggle = (angle: RenderAngle) =>
     setSelected(current => (current.includes(angle) ? current.filter(a => a !== angle) : [...current, angle]));

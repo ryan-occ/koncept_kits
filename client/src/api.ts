@@ -54,6 +54,7 @@ export const api = {
   redraw: (id: number, views: DrawingKey[], notes: string) => request<BuildDto>("POST", `/api/builds/${id}/drawings/redraw`, { views, notes }),
   approve: (id: number) => request<BuildDto>("POST", `/api/builds/${id}/drawings/approve`),
   reopen: (id: number) => request<BuildDto>("POST", `/api/builds/${id}/drawings/reopen`),
+  retryJob: (id: number, retryId: string, startedAt: string, items: string[]) => request<BuildDto>("POST", `/api/builds/${id}/jobs/retry`, { retryId, startedAt, items, confirm: true }),
   render: (id: number, angles: RenderAngle[]) => request<BuildDto>("POST", `/api/builds/${id}/renders`, { angles }),
   vehicleCatalog: () => request<VehicleCatalogDto>("GET", "/api/vehicles/catalog"),
   addVehicle: (car: VehicleRef) => request<{ car: VehicleRef; profile: VehicleProfileDto }>("POST", "/api/vehicles/catalog", car),

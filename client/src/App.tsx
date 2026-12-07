@@ -3,6 +3,7 @@ import { favoriteVehicleKey, type BuildConfig, type BuildDto, type BuildSummaryD
 import { defaultBuildName, defaultConfig, syncBuildNameWithVehicle, withVehicle } from "../../shared/defaults";
 import type { VehicleCatalogDto } from "../../shared/vehicles";
 import { ApiRequestError, api } from "./api";
+import { JobRecoveryPanel } from "./components/JobRecoveryPanel";
 import { Sidebar } from "./components/Sidebar";
 import { BuildForm } from "./components/BuildForm";
 import { DrawingsStep } from "./components/DrawingsStep";
@@ -23,6 +24,7 @@ export function approvedAndCurrent(build: BuildDto | null): boolean {
 }
 
 function initialStep(build: BuildDto): Step {
+  if (build.job && !build.job.done) return build.job.kind === "renders" ? "renders" : "drawings";
   if (approvedAndCurrent(build)) return "renders";
   if (build.drawingSet) return "drawings";
   return "build";
@@ -43,6 +45,11 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [vehicleCatalog, setVehicleCatalog] = useState<VehicleCatalogDto | null>(null);
   const [saving, setSaving] = useState<"idle" | "pending" | "saving" | "saved">("idle");
+  const [connectionLost, setConnectionLost] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const actionLock = useRef(false);
+  const selection = useRef(0);
+  const [opening, setOpening] = useState(false);
   const pendingPatch = useRef<{ name?: string; config?: BuildConfig } | null>(null);
   const saveTimer = useRef<number | null>(null);
 
@@ -54,19 +61,28 @@ export function App() {
   }, []);
 
   const open = useCallback(async (id: number) => {
+    const token = ++selection.current;
+    setOpening(true);
     setError(null);
+    setConnectionLost(false);
     try {
       const next = await api.getBuild(id);
+      if (token !== selection.current) return;
       setBuild(next);
       setStep(initialStep(next));
     } catch (e) {
-      setError(errorText(e));
-    }
+      if (token === selection.current) setError(errorText(e));
+    } finally { if (token === selection.current) setOpening(false); }
   }, []);
 
   useEffect(() => {
     refreshList()
-      .then(list => { if (list[0]) void open(list[0].id); })
+      .then(list => {
+        let saved: number | undefined;
+        try { saved = Number(sessionStorage.getItem("koncept-selected-build")); } catch { /* storage unavailable */ }
+        const target = list.find(item => item.id === saved) ?? list[0];
+        if (target) void open(target.id);
+      })
       .catch(e => { setBuilds([]); setError(errorText(e)); });
   }, [refreshList, open]);
 
@@ -177,7 +193,7 @@ export function App() {
         return pendingPatch.current ? { ...next, name: current.name, config: current.config } : next;
       });
       setSaving("saved");
-      void refreshList();
+      void refreshList().catch(() => {});
       return next;
     } catch (e) {
       setSaving("idle");
@@ -187,7 +203,7 @@ export function App() {
   }, [build, refreshList]);
 
   const queueSave = (patch: { name?: string; config?: BuildConfig }) => {
-    if (!build) return;
+    if (!build || opening || jobRunning || connectionLost || actionLock.current) return;
     const name = patch.name !== undefined
       ? patch.name
       : patch.config
@@ -201,46 +217,74 @@ export function App() {
     saveTimer.current = window.setTimeout(() => { void flush().catch(() => {}); }, 600);
   };
 
-  // While a drawing or render job runs, poll the build so tiles fill in as they finish.
-  const jobRunning = !!build?.job && !build.job.done;
   useEffect(() => {
-    if (!jobRunning || !build) return;
+    if (build) { try { sessionStorage.setItem("koncept-selected-build", String(build.id)); } catch { /* storage unavailable */ } }
+  }, [build?.id]);
+
+  // Sequential GET polling: no overlapping requests and no generation replay.
+  const jobRunning = !!build?.job && !build.job.done;
+  const needsPolling = !opening && (jobRunning || connectionLost);
+  useEffect(() => {
+    if (!needsPolling || !build) return;
     const id = build.id;
-    const timer = window.setInterval(async () => {
+    const token = selection.current;
+    let cancelled = false;
+    let timer: number | undefined;
+    const poll = async () => {
       try {
         const next = await api.getBuild(id);
-        setBuild(current => (current?.id === id ? next : current));
-        if (!next.job || next.job.done) void refreshList();
-      } catch (e) {
-        setError(errorText(e));
+        if (cancelled || token !== selection.current) return;
+        setBuild(current => current?.id === id ? next : current);
+        setConnectionLost(false);
+        if (!next.job || next.job.done) {
+          void refreshList().catch(() => {});
+          return;
+        }
+      } catch {
+        if (cancelled || token !== selection.current) return;
+        setConnectionLost(true);
       }
-    }, 2000);
-    return () => window.clearInterval(timer);
-  }, [jobRunning, build?.id, refreshList]);
+      if (!cancelled) timer = window.setTimeout(poll, 2000);
+    };
+    timer = window.setTimeout(poll, 2000);
+    return () => { cancelled = true; if (timer !== undefined) window.clearTimeout(timer); };
+  }, [needsPolling, build?.id, refreshList]);
 
   /** Runs an action after saving pending edits; shows its error in the banner. */
   const act = async (fn: (id: number) => Promise<BuildDto>) => {
-    if (!build) return;
+    if (!build || opening || actionLock.current || connectionLost) return;
+    actionLock.current = true;
+    setSubmitting(true);
+    const token = selection.current;
+    const id = build.id;
     setError(null);
     try {
       await flush();
-      const next = await fn(build.id);
+      const next = await fn(id);
+      if (token !== selection.current) return;
       setBuild(next);
       void refreshList();
       return next;
     } catch (e) {
-      setError(errorText(e));
+      if (token === selection.current) {
+        setError(errorText(e));
+        if (e instanceof ApiRequestError && (e.code === "NETWORK" || e.code === "JOB_RUNNING" || e.status >= 500)) setConnectionLost(true);
+      }
       return undefined;
-    }
+    } finally { actionLock.current = false; setSubmitting(false); }
   };
 
   const newBuild = async () => {
+    if (actionLock.current || opening) return;
+    const token = ++selection.current;
     setError(null);
+    setConnectionLost(false);
     try {
       await flush();
       const config = defaultConfig();
       const created = await api.createBuild(defaultBuildName(config), config);
       await refreshList();
+      if (token !== selection.current) return;
       setBuild(created);
       setStep("build");
     } catch (e) {
@@ -253,9 +297,11 @@ export function App() {
    * so offer to verify it first. Declining goes back to the Build step, where the profile card is.
    */
   const generateDrawings = async () => {
-    if (!build) return;
+    if (!build || actionLock.current || connectionLost) return;
+    const token = selection.current;
     const { make, model, year } = build.config;
     const profile = await api.vehicleProfile({ make, model, year }).catch(() => null);
+    if (token !== selection.current) return;
     if (profile?.status !== "verified" && !window.confirm(
       `The ${year} ${make} ${model} has no verified vehicle profile yet. Drawings, part sizes and fit checks are more accurate ` +
       `once the car is researched and verified (Build step, Vehicle profile).\n\nGenerate drawings anyway?`,
@@ -268,12 +314,14 @@ export function App() {
 
   /** Copies the car and kit settings into a new build, so a variation doesn't mean re-entering everything. */
   const duplicateBuild = async () => {
-    if (!build) return;
+    if (!build || opening || actionLock.current) return;
+    const token = ++selection.current;
     setError(null);
     try {
       await flush();
       const copy = await api.duplicateBuild(build.id);
       await refreshList();
+      if (token !== selection.current) return;
       setBuild(copy);
       setStep("build");
     } catch (e) {
@@ -285,6 +333,8 @@ export function App() {
     if (!build || !window.confirm(`Delete "${build.name}" with its drawings and renders? This can't be undone.`)) return;
     try {
       await api.deleteBuild(build.id);
+      ++selection.current;
+      setConnectionLost(false);
       pendingPatch.current = null;
       setBuild(null);
       const list = await refreshList();
@@ -294,6 +344,7 @@ export function App() {
     }
   };
 
+  const locked = opening || jobRunning || connectionLost || submitting;
   const stepEnabled = (id: Step) => id === "build" || id === "drawings" || approvedAndCurrent(build);
   const stepDone = (id: Step) =>
     (id === "build" && !!build?.drawingSet) ||
@@ -306,8 +357,8 @@ export function App() {
         builds={builds}
         selectedId={build?.id ?? null}
         usage={usage}
-        onSelect={async id => { await flush().catch(() => {}); void open(id); }}
-        onNew={newBuild}
+        onSelect={async id => { if (actionLock.current) return; await flush().catch(() => {}); void open(id); }}
+        onNew={() => { if (!actionLock.current) void newBuild(); }}
       />
       <main className="main">
         {!build ? (
@@ -328,6 +379,7 @@ export function App() {
                 className="name-input"
                 aria-label="Build name"
                 value={build.name}
+                disabled={locked}
                 maxLength={80}
                 onChange={e => queueSave({ name: e.target.value })}
                 onBlur={() => { if (!build.name.trim()) queueSave({ name: defaultBuildName(build.config) }); }}
@@ -335,8 +387,8 @@ export function App() {
               <span className="save-state" aria-live="polite">
                 {saving === "pending" || saving === "saving" ? "Saving…" : saving === "saved" ? "Saved" : ""}
               </span>
-              <button className="btn" onClick={duplicateBuild} disabled={jobRunning} title="New build with the same car and kit settings">Duplicate</button>
-              <button className="btn danger" onClick={deleteBuild} disabled={jobRunning}>Delete</button>
+              <button className="btn" onClick={duplicateBuild} disabled={locked} title="New build with the same car and kit settings">Duplicate</button>
+              <button className="btn danger" onClick={deleteBuild} disabled={locked}>Delete</button>
             </div>
 
             <nav aria-label="Build steps">
@@ -360,6 +412,13 @@ export function App() {
 
             {error && <div className="banner error" role="alert">{error}</div>}
 
+            {connectionLost && <div className="banner warn" role="status">Connection lost or request outcome uncertain. Reconnecting to saved progress; no generation request will be repeated.</div>}
+            {build.job && <JobRecoveryPanel key={String(build.id) + ":" + (build.job.retry?.id ?? build.job.startedAt)} build={build} disabled={locked} onRetry={items => {
+              const job = build.job;
+              if (!job?.retry || !job.done) return Promise.resolve(undefined);
+              return act(id => api.retryJob(id, job.retry!.id, job.startedAt, items));
+            }} />}
+
             {step === "build" && (
               <BuildForm
                 config={build.config}
@@ -371,7 +430,7 @@ export function App() {
                 onExportFavorites={exportFavoriteBackup}
                 onImportFavorites={importFavoriteBackup}
                 hasDrawings={!!build.drawingSet}
-                disabled={jobRunning}
+                disabled={locked}
                 onChange={config => queueSave({ config })}
                 onNext={() => setStep("drawings")}
                 catalog={vehicleCatalog?.catalog}
@@ -380,7 +439,7 @@ export function App() {
                     car={{ make: build.config.make, model: build.config.model, year: build.config.year }}
                     aiMode={usage?.aiMode ?? null}
                     catalog={vehicleCatalog}
-                    disabled={jobRunning}
+                    disabled={locked}
                     onCatalogChange={setVehicleCatalog}
                     onPickCar={car => queueSave({ config: withVehicle({ ...build.config, trim: undefined }, car.make, car.model, car.year) })}
                   />
@@ -389,7 +448,9 @@ export function App() {
             )}
             {step === "drawings" && (
               <DrawingsStep
+                key={build.id}
                 build={build}
+                blocked={locked}
                 usage={usage}
                 onGenerate={generateDrawings}
                 onRedraw={(views, notes) => act(id => api.redraw(id, views, notes))}
@@ -401,6 +462,7 @@ export function App() {
             {step === "renders" && (
               <RendersStep
                 build={build}
+                blocked={locked}
                 onRender={angles => act(id => api.render(id, angles))}
                 onNext={() => setStep("export")}
               />

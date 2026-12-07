@@ -11,8 +11,9 @@ function keyLabel(key: string): string {
   return DRAWING_VIEW_LABELS[key as keyof typeof DRAWING_VIEW_LABELS] ?? key;
 }
 
-export function DrawingsStep({ build, usage, onGenerate, onRedraw, onApprove, onReopen, onEditBuild }: {
+export function DrawingsStep({ build, blocked = false, usage, onGenerate, onRedraw, onApprove, onReopen, onEditBuild }: {
   build: BuildDto;
+  blocked?: boolean;
   usage: UsageDto | null;
   onGenerate: () => Promise<unknown>;
   onRedraw: (views: DrawingKey[], notes: string) => Promise<unknown>;
@@ -25,7 +26,7 @@ export function DrawingsStep({ build, usage, onGenerate, onRedraw, onApprove, on
   const [busy, setBusy] = useState(false);
   const set = build.drawingSet;
   const job = build.job && (build.job.kind === "drawings" || build.job.kind === "redraw") ? build.job : null;
-  const running = !!build.job && !build.job.done;
+  const running = blocked || (!!build.job && !build.job.done);
   const approved = set?.status === "approved";
   const parts = PART_IDS.filter(id => build.config.parts[id].included);
   const complete = !!set && DRAWING_VIEWS.every(v => set.drawings.some(d => d.view === v))
