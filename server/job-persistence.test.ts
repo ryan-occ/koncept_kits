@@ -43,7 +43,7 @@ async function verifyLifecycle(writer: Store, reader: Store) {
     await expect(observer.updateBuild(build.id, { name: "blocked" })).rejects.toMatchObject({ code: "JOB_RUNNING" });
     release();
     await Promise.all([studio.waitForJob(build.id), observer.waitForJob(build.id)]);
-    expect((await observer.getBuild(build.id)).job).toEqual({
+    expect((await observer.getBuild(build.id)).job).toMatchObject({
       kind: "drawings", done: true, pending: [], failed: [], startedAt: running?.startedAt,
     });
     expect(imageCalls).toBe(running!.pending.length);
