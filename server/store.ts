@@ -138,6 +138,7 @@ export class MemoryStore implements Store {
   private aiAttempts = new Map<string, AiAttempt>();
   async beginAiAttempt(attempt: AiAttempt) {
     if (this.aiAttempts.has(attempt.id)) throw new Error("Duplicate AI attempt");
+    if (attempt.outcome !== "pending") throw new Error("New AI attempt must be pending");
     const now = new Date();
     const quote = attempt.mode === "live" ? evaluateBudget(this.budgetPolicy, [...this.aiAttempts.values()], attempt, now) : undefined;
     this.aiAttempts.set(attempt.id, structuredClone({ ...attempt, ...quote, startedAt: now.toISOString() }));
@@ -749,6 +750,7 @@ export class PostgresStore implements Store {
   }
   async beginAiAttempt(attempt: AiAttempt) {
     try {
+      if (attempt.outcome !== "pending") throw new Error("New AI attempt must be pending");
       await this.budgetTransaction(async client => {
         const { rows: clock } = await client.query("SELECT clock_timestamp() AS now");
         const now = new Date(clock[0].now);
@@ -756,7 +758,7 @@ export class PostgresStore implements Store {
         if (attempt.mode === "live") {
           const { rows: policies } = await client.query("SELECT policy FROM ai_budget_policy WHERE id = 1");
           const month = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
-          const { rows } = await client.query("SELECT snapshot FROM ai_attempts WHERE started_at >= $1 OR snapshot->>'outcome' = 'pending'", [month]);
+          const { rows } = await client.query("SELECT snapshot FROM ai_attempts WHERE started_at >= $1 OR snapshot->>'outcome' IN ('pending', 'uncertain')", [month]);
           quote = evaluateBudget(policies[0]?.policy ?? null, rows.map(row => row.snapshot as AiAttempt), attempt, now);
         }
         const reserved = { ...attempt, ...quote, startedAt: now.toISOString() };
