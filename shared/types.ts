@@ -141,7 +141,8 @@ export interface JobDto {
   kind: "drawings" | "redraw" | "renders";
   /** Views or angles still being generated. */
   pending: string[];
-  failed: Array<{ item: string; error: string }>;
+  failed: Array<{ item: string; error: string; code?: string }>;
+  retry?: { id: string; setId: number; signature: string; approval: string | null; counts: Record<string, number> };
   startedAt: string;
   done: boolean;
 }
