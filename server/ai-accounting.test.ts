@@ -15,9 +15,12 @@ vi.mock("openai", () => ({
 }));
 const meta: AttemptMetadata = { mode: "live", operation: "drawing", endpoint: "images.generate", model: "synthetic" };
 const since = new Date(0);
+const testPolicy = { dailyMicros: 1000000, monthlyMicros: 1000000, operations: Object.fromEntries(["drawing", "render", "spec", "research"].map(k => [k, { dailyMicros: 1000000, monthlyMicros: 1000000 }])) as import("./ai-budget").BudgetPolicy["operations"], prices: ([["synthetic", "images.generate"], [env.imageModel, "images.generate"], [env.imageModel, "images.edit"], [env.textModel, "chat.completions"], [env.textModel, "responses"]] as const).map(([model, endpoint]) => ({ model, endpoint, maxRequestMicros: 100, source: "synthetic fixture", verifiedAt: "2020-01-01T00:00:00Z", validUntil: "2099-01-01T00:00:00Z" })) };
+
 beforeEach(() => { vi.resetAllMocks(); });
 
 async function ledgerTest(store: Store, observer: Store) {
+  await store.setBudgetPolicy(testPolicy);
   const before = new Set((await observer.listAiAttempts(since)).map(a => a.id));
   const own = async () => (await observer.listAiAttempts(since)).filter(a => !before.has(a.id) && a.model === "synthetic");
   await accountAttempt(store, meta, async report => {
@@ -46,10 +49,11 @@ describe("AI accounting", () => {
   });
   it("does not dispatch when intent cannot be persisted; leaves pending evidence when settlement fails", async () => {
     const run = vi.fn().mockResolvedValue(true);
-    await expect(accountAttempt({ beginAiAttempt: async () => { throw new Error("offline"); }, finishAiAttempt: vi.fn() }, meta, run)).rejects.toThrow("offline");
+    const budget = { getBudgetPolicy: async () => testPolicy, listAiAttempts: async () => [] };
+    await expect(accountAttempt({ ...budget, beginAiAttempt: async () => { throw new Error("offline"); }, finishAiAttempt: vi.fn() }, meta, run)).rejects.toThrow("offline");
     expect(run).not.toHaveBeenCalled();
     const store = new MemoryStore();
-    await expect(accountAttempt({ beginAiAttempt: a => store.beginAiAttempt(a), finishAiAttempt: async () => { throw new Error("offline"); } }, meta, run)).rejects.toThrow("offline");
+    await expect(accountAttempt({ ...budget, beginAiAttempt: a => store.beginAiAttempt(a), finishAiAttempt: async () => { throw new Error("offline"); } }, meta, run)).rejects.toThrow("offline");
     expect(run).toHaveBeenCalledTimes(1);
     const rows = await store.listAiAttempts(since);
     expect(rows[0].outcome).toBe("pending");
@@ -60,6 +64,7 @@ describe("AI accounting", () => {
     env.aiMode = "live"; env.openaiKey = "synthetic-not-a-real-key";
     const store = new MemoryStore();
     try {
+      await store.setBudgetPolicy(testPolicy);
       const ai = createAiProvider(store);
       sdk.generate.mockResolvedValue({ data: [{ b64_json: "YQ==" }], usage: { input_tokens: 4, output_tokens: 8 } });
       sdk.edit.mockResolvedValue({ data: [{ b64_json: "Yg==" }] });

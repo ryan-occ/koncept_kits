@@ -203,6 +203,10 @@ export function apiRouter(studio: Studio, library?: VehicleLibrary, paintLibrary
   router.get("/healthz", (_req, res) => { res.json({ ok: true }); });
   router.get("/usage", wrap(async (_req, res) => res.json(await studio.usage())));
   router.get("/usage/accounting", wrap(async (_req, res) => res.json(await studio.usageAccounting())));
+  router.get("/usage/budget", wrap(async (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ policy: await studio.store.getBudgetPolicy(), currency: "USD", unit: "microdollars", enforcement: "non_atomic_preflight" });
+  }));
   router.get("/paint-library", wrap(async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     res.json(paintLibrary

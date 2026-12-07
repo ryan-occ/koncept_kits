@@ -1,3 +1,4 @@
+import { BudgetPolicySchema, type BudgetPolicy } from "./ai-budget";
 import type { AiAttempt, AiAttemptResult } from "./ai-accounting";
 /**
  * Persistence for a single-user studio: builds, one current drawing set per
@@ -107,6 +108,8 @@ export interface Store {
   getPartSpecs(buildId: number): Promise<PartSpecCache | null>;
   putPartSpecs(buildId: number, cache: PartSpecCache): Promise<void>;
 
+  getBudgetPolicy(): Promise<BudgetPolicy | null>;
+  setBudgetPolicy(policy: BudgetPolicy): Promise<void>;
   beginAiAttempt(attempt: AiAttempt): Promise<void>;
   finishAiAttempt(id: string, result: AiAttemptResult): Promise<void>;
   listAiAttempts(since: Date): Promise<AiAttempt[]>;
@@ -129,6 +132,9 @@ export class MemoryStore implements Store {
   private buildLocks = new Set<number>();
   private favoriteVehicles = new Map<string, FavoriteVehicle>();
   private favoriteGroups = new Map<string, string>([["favorites", "Favorites"]]);
+  private budgetPolicy: BudgetPolicy | null = null;
+  async getBudgetPolicy() { return structuredClone(this.budgetPolicy); }
+  async setBudgetPolicy(policy: BudgetPolicy) { this.budgetPolicy = structuredClone(BudgetPolicySchema.parse(policy)); }
   private aiAttempts = new Map<string, AiAttempt>();
   async beginAiAttempt(attempt: AiAttempt) { if (this.aiAttempts.has(attempt.id)) throw new Error("Duplicate AI attempt"); this.aiAttempts.set(attempt.id, structuredClone(attempt)); }
   async finishAiAttempt(id: string, result: AiAttemptResult) { const prior = this.aiAttempts.get(id); if (!prior || prior.outcome !== "pending") throw new Error("AI attempt not pending"); this.aiAttempts.set(id, structuredClone({ ...prior, ...result })); }
@@ -343,6 +349,11 @@ CREATE TABLE IF NOT EXISTS renders (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS renders_build_set_idx ON renders (build_id, set_id, angle, created_at DESC);
+CREATE TABLE IF NOT EXISTS ai_budget_policy (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  policy JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 CREATE TABLE IF NOT EXISTS ai_attempts (
   id UUID PRIMARY KEY,
   started_at TIMESTAMPTZ NOT NULL,
@@ -692,6 +703,13 @@ export class PostgresStore implements Store {
   }
   async putPartSpecs(buildId: number, cache: PartSpecCache) {
     await this.q("UPDATE builds SET part_specs = $2 WHERE id = $1", [buildId, cache]);
+  }
+  async getBudgetPolicy(): Promise<BudgetPolicy | null> {
+    const [row] = await this.q("SELECT policy FROM ai_budget_policy WHERE id = 1");
+    return row ? BudgetPolicySchema.parse(row.policy) : null;
+  }
+  async setBudgetPolicy(policy: BudgetPolicy) {
+    await this.q("INSERT INTO ai_budget_policy (id, policy) VALUES (1, $1::jsonb) ON CONFLICT (id) DO UPDATE SET policy = EXCLUDED.policy, updated_at = now()", [JSON.stringify(BudgetPolicySchema.parse(policy))]);
   }
   async beginAiAttempt(attempt: AiAttempt) {
     await this.q("INSERT INTO ai_attempts (id, started_at, snapshot) VALUES ($1, $2, $3::jsonb)", [attempt.id, attempt.startedAt, JSON.stringify(attempt)]);

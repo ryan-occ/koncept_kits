@@ -1,3 +1,4 @@
+import { BudgetError } from "./ai-budget";
 /**
  * The only module that talks to OpenAI. Everything else asks for "an image from
  * this prompt (+ conditioning images)" or "JSON from this prompt".
@@ -83,6 +84,7 @@ function client(): OpenAI {
 
 export function toAiError(error: unknown): AiError {
   if (error instanceof AiError) return error;
+  if (error instanceof BudgetError) return new AiError(error.message, error.status, error.code);
   const source = error as { status?: number; message?: string };
   const message = error instanceof Error ? error.message : String(error);
   if (source.status === 402 || /insufficient_quota|billing|spend.?cap/i.test(message)) {
@@ -241,7 +243,7 @@ const mock: AiProvider = {
 
 export function createAiProvider(ledger?: AiLedger): AiProvider {
   if (env.aiMode === "live") {
-    if (!ledger) throw new AiError("AI accounting ledger is required.", 503, "AI_ACCOUNTING_UNAVAILABLE");
+    if (!ledger || !ledger.getBudgetPolicy || !ledger.listAiAttempts) throw new AiError("Persistent AI budget accounting is required.", 503, "AI_ACCOUNTING_UNAVAILABLE");
     return liveProvider(ledger);
   }
   return {
