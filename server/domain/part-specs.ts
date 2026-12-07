@@ -173,11 +173,12 @@ export async function generatePartSpecs(
   ai: AiProvider,
   config: BuildConfig,
   vehicle?: VehicleFacts | null,
+  signal?: AbortSignal,
 ): Promise<{ specs: PartSpec[]; source: "ai" | "estimate"; inputTokens: number; outputTokens: number }> {
   const estimates = estimatePartSpecs(config, vehicle);
   if (ai.mode === "mock" || estimates.length === 0) return { specs: estimates, source: "estimate", inputTokens: 0, outputTokens: 0 };
   try {
-    const result = await ai.json(partSpecPrompt(config, vehicle));
+    const result = await ai.json(partSpecPrompt(config, vehicle), signal);
     const parsed = AiResponse.parse(result.value);
     const byId = new Map(parsed.parts.map(p => [p.partId, p]));
     // Every included part must come back; otherwise fall back wholesale so the package is consistent.
