@@ -1,3 +1,4 @@
+import { env } from "../env";
 import express from "express";
 import request from "supertest";
 import { describe, expect, it } from "vitest";
@@ -86,7 +87,13 @@ describe("vehicle library", () => {
     const { ai, prompts, images } = researchingAi();
     const { library, studio, app } = setup(ai);
 
-    const added = await request(app).post("/api/vehicles/catalog").send({ make: "honda", model: "Prelude", year: 2026 });
+    const allowance = { dailyMicros: 1000000, monthlyMicros: 1000000 };
+    await studio.store.setBudgetPolicy({ ...allowance, operations: { drawing: allowance, render: allowance, spec: allowance, research: allowance }, prices: ([[env.imageModel,"images.generate"],[env.imageModel,"images.edit"],[env.textModel,"chat.completions"],[env.textModel,"responses"]] as const).map(([model,endpoint]) => ({ model, endpoint, maxRequestMicros: 100, source: "synthetic fixture", verifiedAt: "2020-01-01T00:00:00Z", validUntil: "2099-01-01T00:00:00Z" })) });
+    const payload = { make: "honda", model: "Prelude", year: 2026 };
+    expect((await request(app).post("/api/vehicles/catalog").send(payload)).status).toBe(409);
+    const estimate = await request(app).post("/api/vehicles/cost-estimate").send({ action: "catalog", payload });
+    expect(estimate.status).toBe(200);
+    const added = await request(app).post("/api/vehicles/catalog").set("X-Cost-Quote", estimate.body.id).send(payload);
     expect(added.status).toBe(201);
     expect(added.body.car).toEqual({ make: "Honda", model: "Prelude", year: 2026 });
     expect(added.body.profile.research.state).toBe("running");
@@ -129,7 +136,8 @@ describe("vehicle library", () => {
 
     // A build of this car sends the verified facts and photo with each car drawing.
     const build = await studio.createBuild("Prelude", config);
-    await studio.generateDrawings(build.id);
+    const drawingQuote = await studio.estimateCost(build.id, "drawings", {});
+    await studio.generateDrawings(build.id, drawingQuote.id);
     await studio.waitForJob(build.id);
     const carDrawings = images.filter(i => i.mockLabel?.includes("VIEW"));
     expect(carDrawings).toHaveLength(4);
