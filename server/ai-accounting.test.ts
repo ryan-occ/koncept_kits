@@ -49,10 +49,11 @@ describe("AI accounting", () => {
   });
   it("does not dispatch when intent cannot be persisted; leaves pending evidence when settlement fails", async () => {
     const run = vi.fn().mockResolvedValue(true);
-    await expect(accountAttempt({ beginAiAttempt: async () => { throw new Error("offline"); }, finishAiAttempt: vi.fn() }, meta, run)).rejects.toThrow("offline");
+    const budget = { getBudgetPolicy: async () => testPolicy, listAiAttempts: async () => [] };
+    await expect(accountAttempt({ ...budget, beginAiAttempt: async () => { throw new Error("offline"); }, finishAiAttempt: vi.fn() }, meta, run)).rejects.toThrow("offline");
     expect(run).not.toHaveBeenCalled();
     const store = new MemoryStore();
-    await expect(accountAttempt({ beginAiAttempt: a => store.beginAiAttempt(a), finishAiAttempt: async () => { throw new Error("offline"); } }, meta, run)).rejects.toThrow("offline");
+    await expect(accountAttempt({ ...budget, beginAiAttempt: a => store.beginAiAttempt(a), finishAiAttempt: async () => { throw new Error("offline"); } }, meta, run)).rejects.toThrow("offline");
     expect(run).toHaveBeenCalledTimes(1);
     const rows = await store.listAiAttempts(since);
     expect(rows[0].outcome).toBe("pending");
