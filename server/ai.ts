@@ -1,4 +1,4 @@
-import { BudgetError, type BudgetStore } from "./ai-budget";
+import { BudgetError } from "./ai-budget";
 /**
  * The only module that talks to OpenAI. Everything else asks for "an image from
  * this prompt (+ conditioning images)" or "JSON from this prompt".
