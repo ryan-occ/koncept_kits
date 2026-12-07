@@ -1,3 +1,4 @@
+import { fingerprint, ConfirmationError, type CostQuote } from "./ai-confirmation";
 import { BudgetError, evaluateBudget, BudgetPolicySchema, type BudgetPolicy } from "./ai-budget";
 import type { AiAttempt, AiAttemptResult } from "./ai-accounting";
 /**
@@ -108,6 +109,8 @@ export interface Store {
   getPartSpecs(buildId: number): Promise<PartSpecCache | null>;
   putPartSpecs(buildId: number, cache: PartSpecCache): Promise<void>;
 
+  saveCostQuote(quote: CostQuote): Promise<void>;
+  consumeCostQuote(id: string, fingerprint: string, policyHash: string): Promise<CostQuote | null>;
   getBudgetPolicy(): Promise<BudgetPolicy | null>;
   setBudgetPolicy(policy: BudgetPolicy): Promise<void>;
   beginAiAttempt(attempt: AiAttempt): Promise<void>;
@@ -132,6 +135,18 @@ export class MemoryStore implements Store {
   private buildLocks = new Set<number>();
   private favoriteVehicles = new Map<string, FavoriteVehicle>();
   private favoriteGroups = new Map<string, string>([["favorites", "Favorites"]]);
+  private costQuotes = new Map<string, CostQuote>();
+  async saveCostQuote(quote: CostQuote) {
+    for (const [id, q] of this.costQuotes) if (Date.parse(q.expiresAt) <= Date.now()) this.costQuotes.delete(id);
+    if (this.costQuotes.has(quote.id)) throw new Error("Duplicate quote");
+    this.costQuotes.set(quote.id, structuredClone(quote));
+  }
+  async consumeCostQuote(id: string, scope: string, policyHash: string) {
+    const q = this.costQuotes.get(id);
+    if (!q || Date.parse(q.expiresAt) <= Date.now() || q.fingerprint !== scope || q.policyHash !== policyHash || fingerprint(q.mode === "live" ? this.budgetPolicy : null) !== policyHash) return null;
+    this.costQuotes.delete(id);
+    return structuredClone(q);
+  }
   private budgetPolicy: BudgetPolicy | null = null;
   async getBudgetPolicy() { return structuredClone(this.budgetPolicy); }
   async setBudgetPolicy(policy: BudgetPolicy) { this.budgetPolicy = structuredClone(BudgetPolicySchema.parse(policy)); }
@@ -141,6 +156,7 @@ export class MemoryStore implements Store {
     if (attempt.outcome !== "pending") throw new Error("New AI attempt must be pending");
     const now = new Date();
     const quote = attempt.mode === "live" ? evaluateBudget(this.budgetPolicy, [...this.aiAttempts.values()], attempt, now) : undefined;
+    if (attempt.authorizedPolicyHash && (fingerprint(this.budgetPolicy) !== attempt.authorizedPolicyHash || !quote || quote.ceilingMicros > attempt.authorizedCeilingMicros!)) throw new ConfirmationError("Pricing changed after confirmation.");
     this.aiAttempts.set(attempt.id, structuredClone({ ...attempt, ...quote, startedAt: now.toISOString() }));
   }
   async finishAiAttempt(id: string, result: AiAttemptResult) {
@@ -363,6 +379,13 @@ CREATE TABLE IF NOT EXISTS renders (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS renders_build_set_idx ON renders (build_id, set_id, angle, created_at DESC);
+CREATE TABLE IF NOT EXISTS ai_cost_quotes (
+  id UUID PRIMARY KEY,
+  expires_at TIMESTAMPTZ NOT NULL,
+  snapshot JSONB NOT NULL,
+  consumed_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS ai_cost_quotes_expiry_idx ON ai_cost_quotes(expires_at);
 CREATE TABLE IF NOT EXISTS ai_budget_policy (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   policy JSONB NOT NULL,
@@ -724,6 +747,23 @@ export class PostgresStore implements Store {
   async putPartSpecs(buildId: number, cache: PartSpecCache) {
     await this.q("UPDATE builds SET part_specs = $2 WHERE id = $1", [buildId, cache]);
   }
+  async saveCostQuote(quote: CostQuote) {
+    await this.budgetTransaction(async client => {
+      await client.query("DELETE FROM ai_cost_quotes WHERE expires_at <= clock_timestamp()");
+      await client.query("INSERT INTO ai_cost_quotes(id, expires_at, snapshot) VALUES ($1,$2,$3::jsonb)", [quote.id, quote.expiresAt, JSON.stringify(quote)]);
+    });
+  }
+  async consumeCostQuote(id: string, scope: string, policyHash: string): Promise<CostQuote | null> {
+    return this.budgetTransaction(async client => {
+      const { rows } = await client.query("SELECT snapshot FROM ai_cost_quotes WHERE id=$1 AND consumed_at IS NULL AND expires_at > clock_timestamp() FOR UPDATE", [id]);
+      const q = rows[0]?.snapshot as CostQuote | undefined;
+      if (!q || q.fingerprint !== scope || q.policyHash !== policyHash) return null;
+      const { rows: policies } = await client.query("SELECT policy FROM ai_budget_policy WHERE id=1");
+      if (fingerprint(q.mode === "live" ? policies[0]?.policy ?? null : null) !== policyHash) return null;
+      await client.query("UPDATE ai_cost_quotes SET consumed_at=clock_timestamp() WHERE id=$1", [id]);
+      return q;
+    });
+  }
   async getBudgetPolicy(): Promise<BudgetPolicy | null> {
     const [row] = await this.q("SELECT policy FROM ai_budget_policy WHERE id = 1");
     return row ? BudgetPolicySchema.parse(row.policy) : null;
@@ -760,12 +800,13 @@ export class PostgresStore implements Store {
           const month = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
           const { rows } = await client.query("SELECT snapshot FROM ai_attempts WHERE started_at >= $1 OR snapshot->>'outcome' IN ('pending', 'uncertain')", [month]);
           quote = evaluateBudget(policies[0]?.policy ?? null, rows.map(row => row.snapshot as AiAttempt), attempt, now);
+          if (attempt.authorizedPolicyHash && (fingerprint(policies[0]?.policy ?? null) !== attempt.authorizedPolicyHash || quote.ceilingMicros > attempt.authorizedCeilingMicros!)) throw new ConfirmationError("Pricing changed after confirmation.");
         }
         const reserved = { ...attempt, ...quote, startedAt: now.toISOString() };
         await client.query("INSERT INTO ai_attempts (id, started_at, snapshot) VALUES ($1, $2, $3::jsonb)", [reserved.id, reserved.startedAt, JSON.stringify(reserved)]);
       });
     } catch (error) {
-      if (error instanceof BudgetError || attempt.mode === "mock") throw error;
+      if (error instanceof BudgetError || error instanceof ConfirmationError || attempt.mode === "mock") throw error;
       throw new BudgetError("AI_BUDGET_UNAVAILABLE", "AI budget reservation could not be confirmed.");
     }
   }
