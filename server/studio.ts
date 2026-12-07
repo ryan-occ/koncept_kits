@@ -303,7 +303,7 @@ export class Studio {
         return;
       }
     }
-    await Promise.all(ordered.filter(v => v !== "side").map(view => this.runItem(job, view, () => drawOne(view))));
+    await this.settleWorkers(ordered.filter(v => v !== "side").map(view => this.runItem(job, view, () => drawOne(view))));
   }
 
   /** One close-up per part, each matched to the approved car view it is measured in. */
@@ -338,7 +338,7 @@ export class Studio {
         });
       }
     };
-    await Promise.all([worker(), worker(), worker()]);
+    await this.settleWorkers([worker(), worker(), worker()]);
   }
 
   /** The selected car's verified size, when the vehicle library has a verified profile for it. */
@@ -438,7 +438,7 @@ export class Studio {
               });
             }
           };
-          await Promise.all([worker(), worker()]);
+          await this.settleWorkers([worker(), worker()]);
         }
       });
       return this.getBuild(id);
@@ -502,8 +502,6 @@ export class Studio {
   }
 
   private async startJob(id: number, kind: JobDto["kind"], items: string[], run: (job: Job) => Promise<void>, prepare?: () => Promise<void>) {
-    const active = this.jobs.get(id);
-    if (active && !active.done && !active.controller.signal.aborted) throw new StudioError("Generation is still running for this build.", 409, "JOB_RUNNING");
     const job: Job = {
       buildId: id, owner: randomUUID(), controller: new AbortController(), kind, pending: [...items], failed: [], startedAt: new Date().toISOString(),
       done: false, promise: Promise.resolve(), writes: Promise.resolve(),
@@ -512,6 +510,8 @@ export class Studio {
     if (!(await this.store.claimJob(id, job.owner, this.snapshot(job)))) {
       throw new StudioError("Generation is still running for this build.", 409, "JOB_RUNNING");
     }
+    const previous = this.jobs.get(id);
+    if (previous && !previous.done) this.loseOwnership(previous);
     this.jobs.set(id, job);
     this.startHeartbeat(job);
     try {
@@ -609,6 +609,12 @@ export class Studio {
     return job.writes;
   }
 
+  private async settleWorkers(workers: Promise<void>[]) {
+    const results = await Promise.allSettled(workers);
+    const failed = results.find(r => r.status === "rejected");
+    if (failed?.status === "rejected") throw failed.reason;
+  }
+
   private async runItem(job: Job, item: string, work: () => Promise<void>) {
     let failure: string | null = null;
     await this.requireOwnership(job);
@@ -632,7 +638,7 @@ export class Studio {
   private async assertIdle(id: number) {
     const local = this.jobs.get(id);
     const stored = await this.store.getJob(id);
-    if (local && !local.done && (!stored || stored.done || stored.startedAt !== local.startedAt)) {
+    if (local && !local.done && (!stored || stored.done)) {
       this.loseOwnership(local);
     }
     if (stored && !stored.done) {
