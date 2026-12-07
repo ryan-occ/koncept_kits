@@ -1,3 +1,4 @@
+import { checkBudget, type BudgetStore, type BudgetQuote } from "./ai-budget";
 import { randomUUID } from "node:crypto";
 
 export type AiOperation = "drawing" | "render" | "spec" | "research";
@@ -10,7 +11,7 @@ export interface AiAttemptResult {
   webSearchCalls: number | null;
   errorCode: string | null;
 }
-export interface AiAttempt {
+export interface AiAttempt extends Partial<BudgetQuote> {
   id: string;
   operation: AiOperation;
   endpoint: "images.generate" | "images.edit" | "chat.completions" | "responses";
@@ -25,6 +26,8 @@ export interface AiAttempt {
   errorCode: string | null;
 }
 export interface AiLedger {
+  getBudgetPolicy?: BudgetStore["getBudgetPolicy"];
+  listAiAttempts?: BudgetStore["listAiAttempts"];
   beginAiAttempt(attempt: AiAttempt): Promise<void>;
   finishAiAttempt(id: string, result: AiAttemptResult): Promise<void>;
 }
@@ -59,7 +62,9 @@ export function summarizeAttempts(attempts: AiAttempt[]) {
 export async function accountAttempt<T>(ledger: AiLedger | undefined, meta: AttemptMetadata, run: (report: (usage: ReportedUsage) => void) => Promise<T>): Promise<T> {
   if (!ledger) return run(() => {});
   const id = randomUUID();
-  await ledger.beginAiAttempt({ ...meta, id, startedAt: new Date().toISOString(), outcome: "pending",
+  const quote = meta.mode === "live" && ledger.getBudgetPolicy && ledger.listAiAttempts
+    ? await checkBudget({ getBudgetPolicy: () => ledger.getBudgetPolicy!(), listAiAttempts: since => ledger.listAiAttempts!(since) }, meta) : undefined;
+  await ledger.beginAiAttempt({ ...meta, ...quote, id, startedAt: new Date().toISOString(), outcome: "pending",
     finishedAt: null, inputTokens: null, outputTokens: null, webSearchCalls: null, errorCode: null });
   let usage: ReportedUsage = {};
   let result: T;
