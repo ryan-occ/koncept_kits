@@ -13,6 +13,7 @@ export interface AiAttemptResult {
 }
 export interface AiAttempt extends Partial<BudgetQuote> {
   quoteId?: string;
+  controlRevision?: number;
   authorizedPolicyHash?: string;
   authorizedCeilingMicros?: number;
   id: string;
@@ -62,7 +63,7 @@ export function summarizeAttempts(attempts: AiAttempt[]) {
 }
 /** A durable intent is required before dispatch. If finalization fails, the
  * pending record remains conservative evidence of a possible charge. */
-export async function accountAttempt<T>(ledger: AiLedger | undefined, meta: AttemptMetadata, run: (report: (usage: ReportedUsage) => void) => Promise<T>, authorization?: Pick<AiAttempt, "quoteId" | "authorizedPolicyHash" | "authorizedCeilingMicros">): Promise<T> {
+export async function accountAttempt<T>(ledger: AiLedger | undefined, meta: AttemptMetadata, run: (report: (usage: ReportedUsage) => void) => Promise<T>, authorization?: Pick<AiAttempt, "quoteId" | "authorizedPolicyHash" | "authorizedCeilingMicros" | "controlRevision">): Promise<T> {
   if (meta.mode === "live" && (!ledger?.getBudgetPolicy || !ledger.listAiAttempts)) throw new BudgetError("AI_BUDGET_UNAVAILABLE", "AI budget data is unavailable.");
   if (!ledger) return run(() => {});
   const id = randomUUID();
