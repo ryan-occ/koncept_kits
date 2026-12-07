@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MemoryStore, PostgresStore, type Store } from "./store";
+import { INTERRUPTED_MESSAGE, MemoryStore, PostgresStore, type Store } from "./store";
 import { Studio } from "./studio";
 import { mockImage, type AiProvider } from "./ai";
 import { defaultConfig } from "../shared/defaults";
@@ -74,12 +74,100 @@ async function verifyFencing(first: Store, second: Store) {
   }
 }
 
+async function verifyRecovery(first: Store, second: Store, expire: () => Promise<void>) {
+  const build = await first.createBuild("Synthetic recovery test", defaultConfig());
+  const job: JobDto = { kind: "redraw", pending: ["front"], failed: [], startedAt: new Date().toISOString(), done: false };
+  const original = mockImage("saved output", "drawing");
+  try {
+    const set = await first.createDrawingSet(build.id, "synthetic");
+    expect(await first.claimJob(build.id, "old-owner", job)).toBe(true);
+    await first.withOwnedJob(build.id, "old-owner", () => first.putDrawing(set.id, "side", original));
+    expect(await first.renewJob(build.id, "old-owner")).toBe(true);
+    expect(await second.recoverExpiredJobs(build.id)).toBe(0);
+    await expire();
+    expect(await first.renewJob(build.id, "old-owner")).toBe(false);
+    expect(await first.saveJob(build.id, "old-owner", { ...job, done: true })).toBe(false);
+    await expect(first.withOwnedJob(build.id, "old-owner", () => first.putDrawing(set.id, "side", mockImage("stale", "drawing")))).rejects.toThrow("ownership");
+    const recovered = await Promise.all([first.recoverExpiredJobs(build.id), second.recoverExpiredJobs(build.id)]);
+    expect(recovered.reduce((a,b) => a+b,0)).toBe(1);
+    expect(await second.getJob(build.id)).toEqual({ ...job, done: true, pending: [], failed: [{ item: "front", error: INTERRUPTED_MESSAGE }] });
+    expect((await second.getDrawing(set.id, "side"))?.data).toEqual(original.data);
+    expect(await second.claimJob(build.id, "new-owner", job)).toBe(true);
+    await expect(first.withOwnedJob(build.id, "old-owner", () => first.putDrawing(set.id, "side", mockImage("stale", "drawing")))).rejects.toThrow("ownership");
+    expect((await second.getDrawing(set.id, "side"))?.data).toEqual(original.data);
+  } finally {
+    await first.deleteBuild(build.id);
+  }
+}
+
+async function verifyLateProvider(store: MemoryStore, advance: () => void) {
+  const build = await store.createBuild("Synthetic late provider", defaultConfig());
+  let entered!: () => void;
+  let release!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  let calls = 0;
+  const ai: AiProvider = {
+    mode: "mock",
+    async image(req) {
+      calls++;
+      entered();
+      await barrier;
+      return { ...mockImage("late", req.kind), inputTokens: 1, outputTokens: 1 };
+    },
+    async json() { return { value: {}, inputTokens: 0, outputTokens: 0 }; },
+  };
+  const studio = new Studio(store, ai, { dailyImageLimit: 1000 });
+  const observer = new Studio(store, ai, { dailyImageLimit: 1000 });
+  try {
+    await studio.generateDrawings(build.id);
+    await started;
+    const set = (await store.getDrawingSet(build.id))!;
+    advance();
+    expect(await observer.recoverInterruptedJobs()).toBe(1);
+    const settled = await observer.getBuild(build.id);
+    expect(settled.job?.done).toBe(true);
+    release();
+    await studio.waitForJob(build.id);
+    expect(calls).toBe(1);
+    expect(await store.listDrawings(set.id)).toEqual([]);
+    expect((await observer.getBuild(build.id)).job).toEqual(settled.job);
+    await observer.updateBuild(build.id, { name: "Recovered" });
+  } finally {
+    release();
+    await studio.waitForJob(build.id);
+    await store.deleteBuild(build.id);
+  }
+}
+
 describe("generation snapshots", () => {
   it("persists lifecycle outside a Studio instance in memory", async () => {
     const store = new MemoryStore();
     await verifyLifecycle(store, store);
     await verifyFencing(store, store);
   });
+  it("expires, recovers once, and rejects stale output writes in memory", async () => {
+    let now = 1000;
+    const store = new MemoryStore(100, () => now);
+    await verifyRecovery(store, store, async () => { now += 101; });
+  });
+  it("discards a late provider response without replay", async () => {
+    let now = 1000;
+    const store = new MemoryStore(100, () => now);
+    await verifyLateProvider(store, () => { now += 101; });
+  });
+  it.skipIf(!testUrl)("recovers expired leases exactly once across PostgreSQL connections", async () => {
+    const url = isolatedUrl(testUrl!);
+    const first = new PostgresStore(url, 1500);
+    const second = new PostgresStore(url, 1500);
+    try {
+      await first.init();
+      await second.init();
+      await verifyRecovery(first, second, () => new Promise(resolve => setTimeout(resolve, 1650)));
+    } finally {
+      await Promise.all([first.close(), second.close()]);
+    }
+  }, 30_000);
   it("stores independent snapshots rather than mutable job references", async () => {
     const store = new MemoryStore();
     const build = await store.createBuild("Snapshot", defaultConfig());
