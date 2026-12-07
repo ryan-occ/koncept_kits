@@ -62,12 +62,12 @@ export function summarizeAttempts(attempts: AiAttempt[]) {
 }
 /** A durable intent is required before dispatch. If finalization fails, the
  * pending record remains conservative evidence of a possible charge. */
-export async function accountAttempt<T>(ledger: AiLedger | undefined, meta: AttemptMetadata, run: (report: (usage: ReportedUsage) => void) => Promise<T>): Promise<T> {
+export async function accountAttempt<T>(ledger: AiLedger | undefined, meta: AttemptMetadata, run: (report: (usage: ReportedUsage) => void) => Promise<T>, authorization?: Pick<AiAttempt, "quoteId" | "authorizedPolicyHash" | "authorizedCeilingMicros">): Promise<T> {
   if (meta.mode === "live" && (!ledger?.getBudgetPolicy || !ledger.listAiAttempts)) throw new BudgetError("AI_BUDGET_UNAVAILABLE", "AI budget data is unavailable.");
   if (!ledger) return run(() => {});
   const id = randomUUID();
   const now = new Date();
-  await ledger.beginAiAttempt({ ...meta, id, startedAt: now.toISOString(), outcome: "pending",
+  await ledger.beginAiAttempt({ ...meta, ...authorization, id, startedAt: now.toISOString(), outcome: "pending",
     finishedAt: null, inputTokens: null, outputTokens: null, webSearchCalls: null, errorCode: null });
   let usage: ReportedUsage = {};
   let result: T;
