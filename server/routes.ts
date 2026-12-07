@@ -1,3 +1,4 @@
+import { dashboard } from "./ai-dashboard";
 import { ConfirmationError, makeCostQuote, withCostConfirmation, type PlannedItem } from "./ai-confirmation";
 import { BudgetError } from "./ai-budget";
 import { env } from "./env";
@@ -206,6 +207,16 @@ export function apiRouter(studio: Studio, library?: VehicleLibrary, paintLibrary
 
   router.get("/healthz", (_req, res) => { res.json({ ok: true }); });
   router.get("/usage", wrap(async (_req, res) => res.json(await studio.usage())));
+  router.get("/usage/dashboard", wrap(async (_req,res) => {
+    res.setHeader("Cache-Control","no-store");
+    res.json(await dashboard(studio.store,studio.ai.mode));
+  }));
+  router.post("/usage/control", wrap(async (req,res) => {
+    const body = z.object({ suspended:z.boolean(), expectedRevision:z.number().int().nonnegative().max(2147483646), reason:z.string().trim().min(1).max(300), confirm:z.literal(true) }).strict().parse(req.body);
+    if (!req.is("application/json") || req.get("X-AI-Control") !== "confirmed") throw new StudioError("Explicit emergency control confirmation required.",403,"CONTROL_CONFIRM_REQUIRED");
+    res.setHeader("Cache-Control","no-store");
+    res.json(await studio.store.changeAiControl(body.suspended,body.expectedRevision,body.reason));
+  }));
   router.get("/usage/accounting", wrap(async (_req, res) => res.json(await studio.usageAccounting())));
   router.get("/usage/budget", wrap(async (_req, res) => {
     res.setHeader("Cache-Control", "no-store");
