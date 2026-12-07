@@ -1,3 +1,4 @@
+import { AiUsagePanel } from "./components/AiUsagePanel";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { favoriteVehicleKey, type BuildConfig, type BuildDto, type BuildSummaryDto, type FavoriteVehicle, type UsageDto } from "../../shared/types";
 import { defaultBuildName, defaultConfig, syncBuildNameWithVehicle, withVehicle } from "../../shared/defaults";
@@ -361,6 +362,7 @@ export function App() {
         onNew={() => { if (!actionLock.current) void newBuild(); }}
       />
       <main className="main">
+        <AiUsagePanel />
         {!build ? (
           <div className="empty">
             <h1>Draw it first, render it once</h1>
