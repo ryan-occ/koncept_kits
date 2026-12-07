@@ -1,3 +1,4 @@
+import type { AiDashboard, AiControl } from "../../shared/ai-control";
 import type {
   BuildConfig, BuildDto, BuildSummaryDto, DrawingKey, FavoriteVehicle, FavoriteVehicleBackup,
   FavoriteVehicleImportResult, PaintLibraryDto, RenderAngle, UsageDto,
@@ -15,12 +16,12 @@ export class ApiRequestError extends Error {
   }
 }
 
-async function request<T>(method: string, url: string, body?: unknown, quoteId?: string): Promise<T> {
+async function request<T>(method: string, url: string, body?: unknown, quoteId?: string, control = false): Promise<T> {
   let res: Response;
   try {
     res = await fetch(url, {
       method,
-      headers: { ...(body === undefined ? {} : { "Content-Type": "application/json" }), ...(quoteId ? { "X-Cost-Quote": quoteId } : {}) },
+      headers: { ...(body === undefined ? {} : { "Content-Type": "application/json" }), ...(quoteId ? { "X-Cost-Quote": quoteId } : {}), ...(control ? { "X-AI-Control": "confirmed" } : {}) },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch {
@@ -59,6 +60,8 @@ async function confirmedVehicle<T>(action: string, path: string, payload: unknow
 export const api = {
   accessStatus: () => request<AccessStatus>("GET", "/api/auth/status"),
   login: (code: string) => request<AccessStatus>("POST", "/api/auth/login", { code }),
+  aiDashboard: () => request<AiDashboard>("GET", "/api/usage/dashboard"),
+  changeAiControl: (suspended: boolean, expectedRevision: number, reason: string) => request<AiControl>("POST", "/api/usage/control", { suspended, expectedRevision, reason, confirm: true }, undefined, true),
   usage: () => request<UsageDto>("GET", "/api/usage"),
   paintLibrary: (refresh = false) => request<PaintLibraryDto>("GET", `/api/paint-library${refresh ? "?refresh=1" : ""}`),
   listBuilds: () => request<BuildSummaryDto[]>("GET", "/api/builds"),
