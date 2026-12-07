@@ -1,4 +1,4 @@
-import { BudgetError, checkBudget, type BudgetStore, type BudgetQuote } from "./ai-budget";
+import { BudgetError, type BudgetStore, type BudgetQuote } from "./ai-budget";
 import { randomUUID } from "node:crypto";
 
 export type AiOperation = "drawing" | "render" | "spec" | "research";
@@ -64,9 +64,7 @@ export async function accountAttempt<T>(ledger: AiLedger | undefined, meta: Atte
   if (!ledger) return run(() => {});
   const id = randomUUID();
   const now = new Date();
-  const quote = meta.mode === "live" && ledger.getBudgetPolicy && ledger.listAiAttempts
-    ? await checkBudget({ getBudgetPolicy: () => ledger.getBudgetPolicy!(), listAiAttempts: since => ledger.listAiAttempts!(since) }, meta, now) : undefined;
-  await ledger.beginAiAttempt({ ...meta, ...quote, id, startedAt: now.toISOString(), outcome: "pending",
+  await ledger.beginAiAttempt({ ...meta, id, startedAt: now.toISOString(), outcome: "pending",
     finishedAt: null, inputTokens: null, outputTokens: null, webSearchCalls: null, errorCode: null });
   let usage: ReportedUsage = {};
   let result: T;
