@@ -101,6 +101,6 @@ export async function researchVehicle(ai: AiProvider, car: VehicleRef, signal?: 
     const result = await ai.research(prompt, signal);
     return { ...normalizeResearch(car, result.value, result.sources), webSearch: result.webSearch, inputTokens: result.inputTokens, outputTokens: result.outputTokens };
   }
-  const result = await ai.json(prompt, signal);
+  const result = await ai.json(prompt, signal, "research");
   return { ...normalizeResearch(car, result.value), webSearch: false, inputTokens: result.inputTokens, outputTokens: result.outputTokens };
 }
