@@ -778,16 +778,16 @@ export class PostgresStore implements Store {
     await this.q("UPDATE builds SET part_specs = $2 WHERE id = $1", [buildId, cache]);
   }
   private controlFromRow(row: { suspended: boolean; revision: number; changed_at: Date | null }): AiControl {
-    if (!row) throw new Error("Emergency control unavailable");
+    if (!row || typeof row.suspended !== "boolean" || !Number.isSafeInteger(row.revision) || row.revision < 0 || (row.changed_at !== null && !(row.changed_at instanceof Date))) throw new Error("Emergency control unavailable");
     return { suspended: row.suspended, revision: row.revision, changedAt: row.changed_at?.toISOString() ?? null };
   }
   async getAiControl() {
     const [row] = await this.q("SELECT suspended, revision, changed_at FROM ai_control WHERE id=1");
-    return this.controlFromRow(row);
+    return this.controlFromRow({ suspended: row?.suspended, revision: row?.revision, changed_at: row?.changed_at });
   }
   async listAiControlEvents(): Promise<AiControlEvent[]> {
     const rows = await this.q("SELECT suspended, revision, changed_at, reason FROM ai_control_events ORDER BY revision DESC LIMIT 100");
-    return rows.map(row => ({ ...this.controlFromRow(row), reason: row.reason }));
+    return rows.map(row => ({ ...this.controlFromRow({ suspended: row.suspended, revision: row.revision, changed_at: row.changed_at }), reason: row.reason }));
   }
   async changeAiControl(suspended: boolean, expectedRevision: number, reason: string) {
     return this.budgetTransaction(async client => {
