@@ -19,10 +19,10 @@ export const BudgetPolicySchema = z.object({
   dailyMicros: amount,
   monthlyMicros: amount,
   operations: z.object({ drawing: allowance, render: allowance, spec: allowance, research: allowance }).strict(),
-  prices: z.array(price).max(100),
+  prices: z.unknown().refine(value => !Array.isArray(value) || value.length <= 100, "At most 100 prices").pipe(z.array(price).max(100)),
 }).strict().superRefine((p, ctx) => {
   const keys = p.prices.map(x => JSON.stringify([x.model, x.endpoint]));
-  if (new Set(keys).size !== keys.length) ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Duplicate model/endpoint pricing" });
+  if (new Set(keys).size !== keys.length) ctx.addIssue({ code: "custom", message: "Duplicate model/endpoint pricing" });
 });
 export type BudgetPolicy = z.infer<typeof BudgetPolicySchema>;
 export type BudgetQuote = { ceilingMicros: number; pricingVerifiedAt: string; pricingSource: string };
@@ -43,12 +43,12 @@ export function evaluateBudget(policy: BudgetPolicy | null, attempts: AiAttempt[
   if (!rate) throw new BudgetError("AI_BUDGET_UNCONFIGURED", "No current configured price envelope for this AI operation.");
   const day = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
   const month = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1);
-  const live = attempts.filter(a => a.mode === "live" && Date.parse(a.startedAt) >= month);
+  const live = attempts.filter(a => a.mode === "live" && (Date.parse(a.startedAt) >= month || a.outcome === "pending"));
   // A historical or ambiguous charge with no recorded ceiling is not zero.
   if (live.some(a => !Number.isSafeInteger(a.ceilingMicros) || (a.ceilingMicros ?? 0) <= 0))
     throw new BudgetError("AI_BUDGET_UNKNOWN", "Unpriced recorded usage prevents safe budget evaluation.");
   const sum = (rows: AiAttempt[]) => rows.reduce((n, a) => n + BigInt(a.ceilingMicros!), 0n);
-  const today = live.filter(a => Date.parse(a.startedAt) >= day);
+  const today = live.filter(a => Date.parse(a.startedAt) >= day || a.outcome === "pending");
   const quote = BigInt(rate.maxRequestMicros);
   const limits = p.operations[operation.parse(meta.operation)];
   const checks: [bigint, number][] = [
@@ -63,7 +63,7 @@ export function evaluateBudget(policy: BudgetPolicy | null, attempts: AiAttempt[
 export async function checkBudget(store: BudgetStore, meta: AttemptMetadata, now = new Date()): Promise<BudgetQuote> {
   try {
     const policy = await store.getBudgetPolicy();
-    const attempts = await store.listAiAttempts(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)));
+    const attempts = await store.listAiAttempts(new Date(0));
     return evaluateBudget(policy, attempts, meta, now);
   } catch (error) {
     if (error instanceof BudgetError) throw error;
