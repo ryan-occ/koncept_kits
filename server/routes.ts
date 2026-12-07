@@ -28,6 +28,7 @@ const boundedArray = <T extends z.ZodType>(item: T, max: number) =>
     .refine(value => !Array.isArray(value) || value.length <= max, { message: `At most ${max} items.` })
     .pipe(z.array(item).min(1).max(max));
 const RedrawBody = z.object({ views: boundedArray(z.enum(DRAWING_KEYS), DRAWING_KEYS.length), notes: z.string().trim().min(1).max(1500) }).strict();
+const RetryBody = z.object({ retryId: z.string().uuid(), startedAt: z.iso.datetime(), items: boundedArray(z.string().min(1).max(64), DRAWING_KEYS.length), confirm: z.literal(true) }).strict();
 const RenderBody = z.object({ angles: boundedArray(z.enum(RENDER_ANGLES), RENDER_ANGLES.length) }).strict();
 /** Favourites may name any car in the catalog, including cars the vehicle library has added. */
 const favoriteVehicleBody = (catalog: VehicleCatalog) => z.object({
@@ -252,6 +253,10 @@ export function apiRouter(studio: Studio, library?: VehicleLibrary, paintLibrary
   router.post("/builds/:id/drawings/redraw", wrap(async (req, res) => {
     const body = RedrawBody.parse(req.body);
     res.status(202).json(await studio.redraw(id(req), body.views, body.notes));
+  }));
+  router.post("/builds/:id/jobs/retry", wrap(async (req, res) => {
+    const body = RetryBody.parse(req.body);
+    res.status(202).json(await studio.retryFailed(id(req), body.retryId, body.startedAt, body.items, body.confirm));
   }));
   router.post("/builds/:id/drawings/approve", wrap(async (req, res) => res.json(await studio.approve(id(req)))));
   router.post("/builds/:id/drawings/reopen", wrap(async (req, res) => res.json(await studio.reopen(id(req)))));
