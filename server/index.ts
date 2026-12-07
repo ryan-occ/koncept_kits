@@ -28,6 +28,8 @@ async function main() {
   // Weekly NHTSA check needs somewhere to keep its results; without a database use "Check now" instead.
   if (env.databaseUrl) vehicles.startSchedule();
   const studio = new Studio(store, ai, undefined, vehicles);
+  await studio.recoverInterruptedJobs();
+  studio.startRecoverySchedule();
 
   const app = express();
   app.disable("x-powered-by");
