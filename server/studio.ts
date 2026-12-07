@@ -290,8 +290,8 @@ export class Studio {
       if (views.length + parts.length !== unique.length) throw new StudioError("Invalid retry drawing.", 400, "RETRY_ITEMS");
       await this.assertBudget(unique.length);
       await this.startJob(id, previous.kind, unique, async job => {
-        if (views.length) await this.drawViews(build, set, views, set.notes, job);
-        if (parts.length) await this.drawParts(build, set, parts, set.notes, job);
+        if (views.length) await this.drawViews(build, set, views, previous.kind === "drawings" ? null : set.notes, job);
+        if (parts.length) await this.drawParts(build, set, parts, previous.kind === "drawings" ? null : set.notes, job);
       }, undefined, retry, retained);
       return this.getBuild(id);
     });
@@ -336,6 +336,7 @@ export class Studio {
     const profile = (await this.vehicles?.forDrawing({ make, model, year })) ?? null;
     const drawOne = async (view: DrawingView) => {
       const previous = notes ? await this.store.getDrawing(set.id, view) : null;
+      const side = await loadSide();
       await this.requireOwnership(job);
       if (job.halt) throw new AiError(job.halt, 429, "AI_PAUSED");
       const result = await this.ai.image({
@@ -343,7 +344,7 @@ export class Studio {
         kind: "drawing",
         prompt: drawingPrompt(build.config, view, notes, profile),
         quality: env.drawingQuality,
-        conditioning: drawingConditioning(view, await loadSide(), previous ? { data: previous.data, mime: previous.mime } : null, profile),
+        conditioning: drawingConditioning(view, side, previous ? { data: previous.data, mime: previous.mime } : null, profile),
         mockLabel: `${build.config.make} ${build.config.model} — ${view.toUpperCase()} VIEW`,
       });
       await this.store.recordUsage("drawing", result.inputTokens, result.outputTokens);
@@ -363,14 +364,20 @@ export class Studio {
 
   /** One close-up per part, each matched to the approved car view it is measured in. */
   private async drawParts(build: BuildRow, set: DrawingSetRow, parts: PartId[], notes: string | null, job: Job) {
+    if (!parts.length) return;
     // Specs first (one cheap text call, cached): each drawing is told the spec's mounting-hole
     // count, so the drawing agrees with the number printed in its sheet's title block.
     if (job.halt) {
       for (const part of parts) await this.finishItem(job, partKey(part), job.halt, "AI_PAUSED");
       return;
     }
+    const queue: PartId[] = [];
+    for (const part of parts) {
+      if (await this.store.getDrawing(set.id, PART_SHEET_VIEWS[part].view)) queue.push(part);
+      else await this.finishItem(job, partKey(part), `Skipped because the ${DRAWING_VIEW_LABELS[PART_SHEET_VIEWS[part].view].toLowerCase()} is missing.`);
+    }
+    if (!queue.length) return;
     const specs = await this.ensurePartSpecs(build, job);
-    const queue = [...parts];
     const worker = async () => {
       for (let part = queue.shift(); part; part = queue.shift()) {
         const partId = part;
@@ -584,7 +591,7 @@ export class Studio {
       }
     } catch (error) {
       try {
-        for (const item of [...job.pending]) await this.finishItem(job, item, message(error));
+        for (const item of [...job.pending]) await this.finishItem(job, item, message(error), error instanceof AiError ? error.code : undefined);
         job.done = true;
         await this.persistJob(job);
       } finally {
