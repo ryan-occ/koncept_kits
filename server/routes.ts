@@ -202,6 +202,7 @@ export function apiRouter(studio: Studio, library?: VehicleLibrary, paintLibrary
 
   router.get("/healthz", (_req, res) => { res.json({ ok: true }); });
   router.get("/usage", wrap(async (_req, res) => res.json(await studio.usage())));
+  router.get("/usage/accounting", wrap(async (_req, res) => res.json(await studio.usageAccounting())));
   router.get("/paint-library", wrap(async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     res.json(paintLibrary
