@@ -706,7 +706,7 @@ export class Studio {
       failure = message(error);
       if (error instanceof AiError) {
         code = error.code;
-        if ((["AI_QUOTA", "AI_RATE_LIMIT", "AI_NOT_CONFIGURED", "AI_ACCOUNTING_UNAVAILABLE"].includes(code) || code.startsWith("AI_BUDGET_"))) job.halt = "Generation paused after a provider limit or configuration failure. Resolve the issue before retrying.";
+        if ((["AI_QUOTA", "AI_RATE_LIMIT", "AI_NOT_CONFIGURED", "AI_ACCOUNTING_UNAVAILABLE"].includes(code) || code.startsWith("AI_BUDGET_") || code === "AI_CONFIRMATION_REQUIRED")) job.halt = "Generation paused after a provider limit or configuration failure. Resolve the issue before retrying.";
       }
       console.error(`[studio] ${job.kind} ${item} failed:`, failure);
     }
