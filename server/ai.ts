@@ -7,6 +7,7 @@
  */
 import OpenAI, { toFile } from "openai";
 import { env, type ImageQuality } from "./env";
+import { accountAttempt, type AiLedger } from "./ai-accounting";
 
 export interface Img {
   data: Buffer;
@@ -46,7 +47,7 @@ export class AiError extends Error {
 export interface AiProvider {
   readonly mode: "live" | "mock";
   image(request: ImageRequest): Promise<ImageResult>;
-  json(prompt: string, signal?: AbortSignal): Promise<{ value: unknown; inputTokens: number; outputTokens: number }>;
+  json(prompt: string, signal?: AbortSignal, operation?: "spec" | "research"): Promise<{ value: unknown; inputTokens: number; outputTokens: number }>;
   /** JSON answer researched on the web, with the pages it cited. Optional: callers fall back to json(). */
   research?(prompt: string, signal?: AbortSignal): Promise<ResearchResult>;
 }
@@ -108,12 +109,14 @@ export function orderConditioning(conditioning: ConditioningImage[] = []): Condi
   return [...conditioning.filter(c => c.role === "base"), ...conditioning.filter(c => c.role === "reference")];
 }
 
+function liveProvider(ledger?: AiLedger): AiProvider {
 const live: AiProvider = {
   mode: "live",
-  async image({ prompt, quality, conditioning, signal }) {
+  async image({ prompt, quality, conditioning, signal, kind }) {
     const ordered = orderConditioning(conditioning);
     const fullPrompt = composePrompt(prompt, ordered);
     try {
+      return await accountAttempt(ledger, { operation: kind, endpoint: ordered.length ? "images.edit" : "images.generate", mode: "live", model: env.imageModel }, async report => {
       const api = client();
       const response = ordered.length
         ? await api.images.edit({
@@ -130,44 +133,51 @@ const live: AiProvider = {
             size: "1536x1024",
             quality,
           }, { signal });
+      const usage = response.usage as { input_tokens?: number; output_tokens?: number } | undefined;
+      report({ inputTokens: usage?.input_tokens, outputTokens: usage?.output_tokens, webSearchCalls: 0 });
       const b64 = response.data?.[0]?.b64_json;
       if (!b64) throw new AiError("The image provider returned no image.", 502, "AI_EMPTY");
-      const usage = response.usage as { input_tokens?: number; output_tokens?: number } | undefined;
       return {
         data: Buffer.from(b64, "base64"),
         mime: "image/png",
         inputTokens: usage?.input_tokens ?? 0,
         outputTokens: usage?.output_tokens ?? 0,
       };
+      });
     } catch (error) {
       throw toAiError(error);
     }
   },
-  async json(prompt, signal) {
+  async json(prompt, signal, operation = "spec") {
     try {
+      return await accountAttempt(ledger, { operation, endpoint: "chat.completions", mode: "live", model: env.textModel }, async report => {
       const response = await client().chat.completions.create({
         model: env.textModel,
         messages: [{ role: "user", content: prompt }],
         response_format: { type: "json_object" },
         max_completion_tokens: 4096,
       }, { signal });
+      report({ inputTokens: response.usage?.prompt_tokens, outputTokens: response.usage?.completion_tokens, webSearchCalls: 0 });
       const text = response.choices[0]?.message.content ?? "";
       return {
         value: JSON.parse(text),
         inputTokens: response.usage?.prompt_tokens ?? 0,
         outputTokens: response.usage?.completion_tokens ?? 0,
       };
+      });
     } catch (error) {
       throw toAiError(error);
     }
   },
   async research(prompt, signal) {
     try {
+      return await accountAttempt(ledger, { operation: "research", endpoint: "responses", mode: "live", model: env.textModel }, async report => {
       const response = await client().responses.create({
         model: env.textModel,
         tools: [{ type: "web_search" }],
         input: prompt,
       }, { signal });
+      report({ inputTokens: response.usage?.input_tokens, outputTokens: response.usage?.output_tokens, webSearchCalls: response.output?.filter(item => item.type === "web_search_call").length });
       const sources = new Map<string, string>();
       for (const item of response.output ?? []) {
         if (item.type !== "message") continue;
@@ -185,18 +195,21 @@ const live: AiProvider = {
         inputTokens: response.usage?.input_tokens ?? 0,
         outputTokens: response.usage?.output_tokens ?? 0,
       };
+      });
     } catch (error) {
       const status = (error as { status?: number }).status;
       // The configured text model may not support the web search tool: answer from its own knowledge instead.
       if (status === 400 || status === 404) {
         console.warn("[ai] web search unavailable for TEXT_MODEL, researching without it:", error instanceof Error ? error.message.slice(0, 160) : error);
-        const fallback = await live.json(prompt, signal);
+        const fallback = await live.json(prompt, signal, "research");
         return { ...fallback, sources: [], webSearch: false };
       }
       throw toAiError(error);
     }
   },
 };
+return live;
+}
 
 function escapeXml(value: string): string {
   return value.replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" }[ch]!));
@@ -226,6 +239,20 @@ const mock: AiProvider = {
   },
 };
 
-export function createAiProvider(): AiProvider {
-  return env.aiMode === "live" ? live : mock;
+export function createAiProvider(ledger?: AiLedger): AiProvider {
+  if (env.aiMode === "live") {
+    if (!ledger) throw new AiError("AI accounting ledger is required.", 503, "AI_ACCOUNTING_UNAVAILABLE");
+    return liveProvider(ledger);
+  }
+  return {
+    mode: "mock",
+    image: req => accountAttempt(ledger, { operation: req.kind, endpoint: req.conditioning?.length ? "images.edit" : "images.generate", mode: "mock", model: "mock" }, async report => {
+      report({ inputTokens: 0, outputTokens: 0, webSearchCalls: 0 });
+      return mock.image(req);
+    }),
+    json: (prompt, signal, operation = "spec") => accountAttempt(ledger, { operation, endpoint: "chat.completions", mode: "mock", model: "mock" }, async report => {
+      report({ inputTokens: 0, outputTokens: 0, webSearchCalls: 0 });
+      return mock.json(prompt, signal);
+    }),
+  };
 }
