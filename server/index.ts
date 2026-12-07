@@ -19,7 +19,7 @@ async function main() {
   });
   const store = createStore(env.databaseUrl);
   await store.init();
-  const ai = createAiProvider();
+  const ai = createAiProvider(store);
   const vehicleStore = createVehicleStore(env.databaseUrl);
   await vehicleStore.init();
   const vehicles = new VehicleLibrary(vehicleStore, ai, {
