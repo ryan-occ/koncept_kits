@@ -6,12 +6,12 @@
  *                     └──────────── reopen ◄───────────────┘
  *
  * Generation executes in-process; the latest job snapshot is stored with the build.
- * Atomic admission and owner fencing protect generation; restart recovery is a separate phase.
+ * Atomic admission, renewable leases and conservative interruption recovery protect generation.
  */
 import { AiError, type AiProvider, type Img } from "./ai";
 import { env } from "./env";
 import { randomUUID } from "node:crypto";
-import { BuildLockBusyError, type Store, type BuildRow, type DrawingSetRow, type PartSpecCache } from "./store";
+import { JOB_HEARTBEAT_MS, JobOwnershipLostError, BuildLockBusyError, type Store, type BuildRow, type DrawingSetRow, type PartSpecCache } from "./store";
 import type { VehicleLibrary } from "./vehicles/library";
 import { configSignature } from "./domain/signature";
 import {
@@ -37,6 +37,9 @@ export class StudioError extends Error {
 interface Job extends JobDto {
   buildId: number;
   owner: string;
+  controller: AbortController;
+  heartbeat?: ReturnType<typeof setInterval>;
+  renewing?: Promise<void>;
   promise: Promise<void>;
   writes: Promise<void>;
 }
@@ -52,6 +55,7 @@ function message(error: unknown): string {
 
 export class Studio {
   private jobs = new Map<number, Job>();
+  private recoveryTimer?: ReturnType<typeof setInterval>;
 
   constructor(
     readonly store: Store,
@@ -59,7 +63,25 @@ export class Studio {
     private readonly limits = { dailyImageLimit: env.dailyImageLimit },
     /** Verified vehicle profiles add size, design details and reference photos to the car drawings. */
     private readonly vehicles?: Pick<VehicleLibrary, "forDrawing">,
+    private readonly heartbeatMs = JOB_HEARTBEAT_MS,
   ) {}
+
+  async recoverInterruptedJobs() {
+    return this.store.recoverExpiredJobs();
+  }
+
+  startRecoverySchedule() {
+    if (this.recoveryTimer) return;
+    let running = false;
+    this.recoveryTimer = setInterval(async () => {
+      if (running) return;
+      running = true;
+      try { await this.recoverInterruptedJobs(); }
+      catch (error) { console.error("[studio] recovery scan failed:", message(error)); }
+      finally { running = false; }
+    }, this.heartbeatMs);
+    this.recoveryTimer.unref();
+  }
 
   // ─── Queries ──────────────────────────────────────────────────────────────
 
@@ -99,6 +121,7 @@ export class Studio {
     const signature = configSignature(build.config);
     const drawings = set ? await this.store.listDrawings(set.id) : [];
     const renders = set ? await this.store.latestRenders(id, set.id) : [];
+    await this.store.recoverExpiredJobs(id);
     const job = await this.store.getJob(id);
     const specs = await this.currentSpecs(build);
     return {
@@ -191,9 +214,9 @@ export class Studio {
       const parts = includedParts(build.config);
       await this.assertBudget(DRAWING_VIEWS.length + parts.length);
       let set: DrawingSetRow;
-      await this.startJob(id, "drawings", [...DRAWING_VIEWS, ...parts.map(partKey)], async () => {
-        await this.drawViews(build, set, [...DRAWING_VIEWS], null);
-        await this.drawParts(build, set, parts, null);
+      await this.startJob(id, "drawings", [...DRAWING_VIEWS, ...parts.map(partKey)], async job => {
+        await this.drawViews(build, set, [...DRAWING_VIEWS], null, job);
+        await this.drawParts(build, set, parts, null, job);
       }, async () => { set = await this.store.createDrawingSet(id, configSignature(build.config)); });
       return this.getBuild(id);
     });
@@ -212,9 +235,9 @@ export class Studio {
       const parts = includedParts(build.config).filter(p => keys.includes(partKey(p)));
       if (views.length + parts.length === 0) throw new StudioError("Pick at least one drawing to redraw.", 400, "NO_VIEWS");
       await this.assertBudget(views.length + parts.length);
-      await this.startJob(id, "redraw", [...views, ...parts.map(partKey)], async () => {
-        if (views.length) await this.drawViews(build, set, views, notes);
-        if (parts.length) await this.drawParts(build, set, parts, notes);
+      await this.startJob(id, "redraw", [...views, ...parts.map(partKey)], async job => {
+        if (views.length) await this.drawViews(build, set, views, notes, job);
+        if (parts.length) await this.drawParts(build, set, parts, notes, job);
       }, () => this.store.updateDrawingSet(set.id, { notes }));
       return this.getBuild(id);
     });
@@ -248,7 +271,7 @@ export class Studio {
     });
   }
 
-  private async drawViews(build: BuildRow, set: DrawingSetRow, views: DrawingView[], notes: string | null) {
+  private async drawViews(build: BuildRow, set: DrawingSetRow, views: DrawingView[], notes: string | null, job: Job) {
     // The side elevation anchors the other views, so it is always drawn first.
     const ordered = views.includes("side") ? ["side" as const, ...views.filter(v => v !== "side")] : views;
     const loadSide = async (): Promise<Img | null> => {
@@ -259,7 +282,9 @@ export class Studio {
     const profile = (await this.vehicles?.forDrawing({ make, model, year })) ?? null;
     const drawOne = async (view: DrawingView) => {
       const previous = notes ? await this.store.getDrawing(set.id, view) : null;
+      await this.requireOwnership(job);
       const result = await this.ai.image({
+        signal: job.controller.signal,
         kind: "drawing",
         prompt: drawingPrompt(build.config, view, notes, profile),
         quality: env.drawingQuality,
@@ -268,9 +293,8 @@ export class Studio {
       });
       await this.store.recordUsage("drawing", result.inputTokens, result.outputTokens);
       console.log(`[studio] drawing ${view} (${env.drawingQuality}): ${result.inputTokens} in / ${result.outputTokens} out tokens`);
-      await this.store.putDrawing(set.id, view, result);
+      await this.ownedWrite(job, () => this.store.putDrawing(set.id, view, result));
     };
-    const job = this.jobs.get(build.id)!;
     if (ordered[0] === "side") {
       await this.runItem(job, "side", () => drawOne("side"));
       if (job.failed.some(f => f.item === "side") && !(await loadSide())) {
@@ -283,11 +307,10 @@ export class Studio {
   }
 
   /** One close-up per part, each matched to the approved car view it is measured in. */
-  private async drawParts(build: BuildRow, set: DrawingSetRow, parts: PartId[], notes: string | null) {
-    const job = this.jobs.get(build.id)!;
+  private async drawParts(build: BuildRow, set: DrawingSetRow, parts: PartId[], notes: string | null, job: Job) {
     // Specs first (one cheap text call, cached): each drawing is told the spec's mounting-hole
     // count, so the drawing agrees with the number printed in its sheet's title block.
-    const specs = await this.ensurePartSpecs(build);
+    const specs = await this.ensurePartSpecs(build, job);
     const queue = [...parts];
     const worker = async () => {
       for (let part = queue.shift(); part; part = queue.shift()) {
@@ -300,7 +323,9 @@ export class Studio {
         }
         await this.runItem(job, key, async () => {
           const previous = notes ? await this.store.getDrawing(set.id, key) : null;
+          await this.requireOwnership(job);
           const result = await this.ai.image({
+            signal: job.controller.signal,
             kind: "drawing",
             prompt: partDrawingPrompt(build.config, partId, notes, specs.specs.find(s => s.partId === partId)?.mountingPoints),
             quality: env.drawingQuality,
@@ -309,7 +334,7 @@ export class Studio {
           });
           await this.store.recordUsage("drawing", result.inputTokens, result.outputTokens);
           console.log(`[studio] part ${partId} (${env.drawingQuality}): ${result.inputTokens} in / ${result.outputTokens} out tokens`);
-          await this.store.putDrawing(set.id, key, result);
+          await this.ownedWrite(job, () => this.store.putDrawing(set.id, key, result));
         });
       }
     };
@@ -323,15 +348,17 @@ export class Studio {
   }
 
   /** Part dimensions for the current config and the car's verified size, cached per both. */
-  private async ensurePartSpecs(build: BuildRow): Promise<PartSpecCache> {
+  private async ensurePartSpecs(build: BuildRow, job?: Job): Promise<PartSpecCache> {
     const vehicle = await this.vehicleFacts(build.config);
     const signature = specsKey(build.config, vehicle);
     const cached = await this.store.getPartSpecs(build.id);
     if (cached && cached.signature === signature) return cached;
-    const generated = await generatePartSpecs(this.ai, build.config, vehicle);
+    if (job) await this.requireOwnership(job);
+    const generated = await generatePartSpecs(this.ai, build.config, vehicle, job?.controller.signal);
     if (generated.source === "ai") await this.store.recordUsage("spec", generated.inputTokens, generated.outputTokens);
     const cache: PartSpecCache = { signature, specs: generated.specs, source: generated.source };
-    await this.store.putPartSpecs(build.id, cache);
+    if (job) await this.ownedWrite(job, () => this.store.putPartSpecs(build.id, cache));
+    else await this.store.putPartSpecs(build.id, cache);
     return cache;
   }
 
@@ -383,8 +410,7 @@ export class Studio {
         ? (await this.store.latestRenders(id, set.id, true)).filter(r => r.createdAt >= approvedAt && !unique.includes(r.angle))
         : [];
       const finished: FinishReference[] = kept.map(r => ({ angle: r.angle, data: r.data, mime: r.mime }));
-      await this.startJob(id, "renders", unique, async () => {
-        const job = this.jobs.get(id)!;
+      await this.startJob(id, "renders", unique, async job => {
         // Straight-on views are made from a drawing in place, so they come out most faithful;
         // they go first and the 3/4 angles then match their paint and materials.
         const phases = [unique.filter(a => RENDER_BASE_VIEW[a]), unique.filter(a => !RENDER_BASE_VIEW[a])];
@@ -396,7 +422,9 @@ export class Studio {
             for (let angle = queue.shift(); angle; angle = queue.shift()) {
               const current = angle;
               await this.runItem(job, current, async () => {
+                await this.requireOwnership(job);
                 const result = await this.ai.image({
+                  signal: job.controller.signal,
                   kind: "render",
                   prompt: renderPrompt(build.config, current),
                   quality: env.renderQuality,
@@ -405,7 +433,7 @@ export class Studio {
                 });
                 await this.store.recordUsage("render", result.inputTokens, result.outputTokens);
                 console.log(`[studio] render ${current} (${env.renderQuality}): ${result.inputTokens} in / ${result.outputTokens} out tokens`);
-                await this.store.addRender(id, set.id, current, result);
+                await this.ownedWrite(job, () => this.store.addRender(id, set.id, current, result));
                 finished.push({ angle: current, data: result.data, mime: result.mime });
               });
             }
@@ -463,18 +491,21 @@ export class Studio {
   }
 
   private async withBuildLock<T>(id: number, work: () => Promise<T>): Promise<T> {
-    try { return await this.store.withBuildLock(id, work); }
+    try {
+      await this.store.recoverExpiredJobs(id);
+      return await this.store.withBuildLock(id, work);
+    }
     catch (error) {
       if (error instanceof BuildLockBusyError) throw new StudioError("A build operation is already running.", 409, "JOB_RUNNING");
       throw error;
     }
   }
 
-  private async startJob(id: number, kind: JobDto["kind"], items: string[], run: () => Promise<void>, prepare?: () => Promise<void>) {
+  private async startJob(id: number, kind: JobDto["kind"], items: string[], run: (job: Job) => Promise<void>, prepare?: () => Promise<void>) {
     const active = this.jobs.get(id);
-    if (active && !active.done) throw new StudioError("Generation is still running for this build.", 409, "JOB_RUNNING");
+    if (active && !active.done && !active.controller.signal.aborted) throw new StudioError("Generation is still running for this build.", 409, "JOB_RUNNING");
     const job: Job = {
-      buildId: id, owner: randomUUID(), kind, pending: [...items], failed: [], startedAt: new Date().toISOString(),
+      buildId: id, owner: randomUUID(), controller: new AbortController(), kind, pending: [...items], failed: [], startedAt: new Date().toISOString(),
       done: false, promise: Promise.resolve(), writes: Promise.resolve(),
     };
     // Atomic database ownership is established before any destructive preparation or AI work.
@@ -482,16 +513,21 @@ export class Studio {
       throw new StudioError("Generation is still running for this build.", 409, "JOB_RUNNING");
     }
     this.jobs.set(id, job);
+    this.startHeartbeat(job);
     try {
-      await prepare?.();
+      if (prepare) await this.store.withOwnedJob(id, job.owner, prepare);
     } catch (error) {
-      for (const item of [...job.pending]) await this.finishItem(job, item, message(error));
-      job.done = true;
-      try { await this.persistJob(job); }
-      catch (persistError) { job.done = false; throw persistError; }
+      try {
+        for (const item of [...job.pending]) await this.finishItem(job, item, message(error));
+        job.done = true;
+        await this.persistJob(job);
+      } finally {
+        this.stopHeartbeat(job);
+        if (this.jobs.get(id) === job) this.jobs.delete(id);
+      }
       throw error;
     }
-    job.promise = Promise.resolve().then(run)
+    job.promise = Promise.resolve().then(() => run(job))
       .catch(async error => {
         for (const item of [...job.pending]) await this.finishItem(job, item, message(error));
       })
@@ -504,8 +540,54 @@ export class Studio {
       })
       .catch(error => {
         // Keep the last durable state visible; do not silently retry paid work.
+        this.loseOwnership(job);
         console.error("[studio] unable to persist generation progress:", message(error));
+      })
+      .finally(() => {
+        this.stopHeartbeat(job);
+        if (this.jobs.get(id) === job && job.controller.signal.aborted) this.jobs.delete(id);
       });
+  }
+
+  private startHeartbeat(job: Job) {
+    job.heartbeat = setInterval(() => {
+      if (job.renewing || job.done || job.controller.signal.aborted) return;
+      job.renewing = this.store.renewJob(job.buildId, job.owner).then(ok => {
+        if (!ok && !job.done) this.loseOwnership(job);
+      }).catch(() => { if (!job.done) this.loseOwnership(job); })
+        .finally(() => { job.renewing = undefined; });
+    }, this.heartbeatMs);
+    job.heartbeat.unref();
+  }
+
+  private stopHeartbeat(job: Job) {
+    if (job.heartbeat) clearInterval(job.heartbeat);
+    job.heartbeat = undefined;
+  }
+
+  private loseOwnership(job: Job) {
+    job.controller.abort(new JobOwnershipLostError());
+    this.stopHeartbeat(job);
+  }
+
+  private async requireOwnership(job: Job) {
+    if (job.controller.signal.aborted) throw new JobOwnershipLostError();
+    try {
+      if (!(await this.store.renewJob(job.buildId, job.owner))) throw new JobOwnershipLostError();
+    } catch (error) {
+      this.loseOwnership(job);
+      throw error;
+    }
+    if (job.controller.signal.aborted) throw new JobOwnershipLostError();
+  }
+
+  private async ownedWrite<T>(job: Job, work: () => Promise<T>): Promise<T> {
+    if (job.controller.signal.aborted) throw new JobOwnershipLostError();
+    try { return await this.store.withOwnedJob(job.buildId, job.owner, work); }
+    catch (error) {
+      if (error instanceof JobOwnershipLostError) this.loseOwnership(job);
+      throw error;
+    }
   }
 
   private snapshot(job: Job): JobDto {
@@ -519,8 +601,9 @@ export class Studio {
     const snapshot = this.snapshot(job);
     // Snapshot at mutation time, serialize writes so parallel workers cannot regress progress.
     job.writes = job.writes.then(async () => {
-      if (!(await this.store.saveJob(job.buildId, job.owner, snapshot))) {
-        throw new Error("Generation ownership lost.");
+      if (job.controller.signal.aborted || !(await this.store.saveJob(job.buildId, job.owner, snapshot))) {
+        this.loseOwnership(job);
+        throw new JobOwnershipLostError();
       }
     });
     return job.writes;
@@ -528,9 +611,11 @@ export class Studio {
 
   private async runItem(job: Job, item: string, work: () => Promise<void>) {
     let failure: string | null = null;
+    await this.requireOwnership(job);
     try {
       await work();
     } catch (error) {
+      if (error instanceof JobOwnershipLostError || job.controller.signal.aborted) throw error;
       failure = message(error);
       console.error(`[studio] ${job.kind} ${item} failed:`, failure);
     }
@@ -547,7 +632,10 @@ export class Studio {
   private async assertIdle(id: number) {
     const local = this.jobs.get(id);
     const stored = await this.store.getJob(id);
-    if ((local && !local.done) || (stored && !stored.done)) {
+    if (local && !local.done && (!stored || stored.done || stored.startedAt !== local.startedAt)) {
+      this.loseOwnership(local);
+    }
+    if (stored && !stored.done) {
       throw new StudioError("Generation is still running for this build.", 409, "JOB_RUNNING");
     }
   }
