@@ -1,3 +1,5 @@
+import type { AiControl } from "../shared/ai-control";
+import { BudgetError } from "./ai-budget";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { evaluateBudget, type BudgetPolicy, type BudgetStore } from "./ai-budget";
@@ -10,12 +12,14 @@ export interface CostQuote {
   expiresAt: string;
   mode: "live" | "mock";
   policyHash: string;
+  controlRevision: number;
   items: QuoteItem[];
   totalMicros: number;
   remainingDailyMicros: number | null;
   remainingMonthlyMicros: number | null;
 }
 export interface ConfirmationStore extends BudgetStore {
+  getAiControl(): Promise<AiControl>;
   saveCostQuote(quote: CostQuote): Promise<void>;
   consumeCostQuote(id: string, fingerprint: string, policyHash: string): Promise<CostQuote | null>;
 }
@@ -32,6 +36,8 @@ export function fingerprint(value: unknown): string {
 export type PlannedItem = Omit<QuoteItem, "ceilingMicros">;
 export async function makeCostQuote(store: ConfirmationStore, mode: CostQuote["mode"], scope: unknown, plan: PlannedItem[], now = new Date()): Promise<CostQuote> {
   if (plan.some(p => !Number.isSafeInteger(p.count) || p.count < 1 || p.count > 32 || !p.endpoints.length)) throw new ConfirmationError("Invalid request plan.");
+  const control = await store.getAiControl();
+  if (mode === "live" && control.suspended) throw new BudgetError("AI_BUDGET_SUSPENDED", "Paid AI requests are suspended.");
   const policy = mode === "live" ? await store.getBudgetPolicy() : null;
   const attempts = mode === "live" ? await store.listAiAttempts(new Date(0)) : [];
   const simulated = [...attempts];
@@ -63,7 +69,7 @@ export async function makeCostQuote(store: ConfirmationStore, mode: CostQuote["m
     const limit = BigInt(day ? p.dailyMicros : p.monthlyMicros);
     return Number(used >= limit ? 0n : limit - used);
   };
-  const quote: CostQuote = { id: randomUUID(), fingerprint: fingerprint(scope), expiresAt: new Date(expiry).toISOString(), mode, policyHash: fingerprint(policy), items, totalMicros: items.reduce((n, i) => n + i.count * i.ceilingMicros, 0), remainingDailyMicros: policy ? remaining(policy, true) : null, remainingMonthlyMicros: policy ? remaining(policy, false) : null };
+  const quote: CostQuote = { id: randomUUID(), fingerprint: fingerprint(scope), expiresAt: new Date(expiry).toISOString(), mode, policyHash: fingerprint(policy), controlRevision: control.revision, items, totalMicros: items.reduce((n, i) => n + i.count * i.ceilingMicros, 0), remainingDailyMicros: policy ? remaining(policy, true) : null, remainingMonthlyMicros: policy ? remaining(policy, false) : null };
   await store.saveCostQuote(quote);
   return quote;
 }
@@ -71,17 +77,18 @@ const context = new AsyncLocalStorage<{ quote: CostQuote; remaining: number[] }>
 export async function withCostConfirmation<T>(store: ConfirmationStore, mode: CostQuote["mode"], id: string | undefined, scope: unknown, work: () => Promise<T>): Promise<T> {
   if (mode === "mock" && !id) return work();
   if (!id) throw new ConfirmationError("Confirm a current server cost estimate before continuing.");
+  if (mode === "live" && (await store.getAiControl()).suspended) throw new BudgetError("AI_BUDGET_SUSPENDED", "Paid AI requests are suspended.");
   const policyHash = fingerprint(mode === "live" ? await store.getBudgetPolicy() : null);
   const quote = await store.consumeCostQuote(id, fingerprint(scope), policyHash);
   if (!quote || quote.mode !== mode) throw new ConfirmationError("Cost estimate expired, changed or already used. Request a new estimate.");
   return context.run({ quote, remaining: quote.items.map(i => i.count) }, work);
 }
-export function authorizeAttempt(meta: AttemptMetadata): { quoteId: string; authorizedCeilingMicros: number; authorizedPolicyHash: string } | undefined {
+export function authorizeAttempt(meta: AttemptMetadata): { quoteId: string; authorizedCeilingMicros: number; authorizedPolicyHash: string; controlRevision: number } | undefined {
   if (meta.mode === "mock") return undefined;
   const current = context.getStore();
   if (!current || current.quote.mode !== "live") throw new ConfirmationError("AI request has no confirmed cost estimate.");
   const i = current.quote.items.findIndex((item, index) => current.remaining[index] > 0 && item.operation === meta.operation && item.model === meta.model && item.endpoints.includes(meta.endpoint));
   if (i < 0) throw new ConfirmationError("AI request exceeds the confirmed request plan.");
   current.remaining[i]--;
-  return { quoteId: current.quote.id, authorizedCeilingMicros: current.quote.items[i].ceilingMicros, authorizedPolicyHash: current.quote.policyHash };
+  return { quoteId: current.quote.id, authorizedCeilingMicros: current.quote.items[i].ceilingMicros, authorizedPolicyHash: current.quote.policyHash, controlRevision: current.quote.controlRevision };
 }
