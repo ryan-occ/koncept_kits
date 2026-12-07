@@ -41,6 +41,7 @@ it("retains pending exposure across UTC periods and never refunds failed attempt
   const p = policy();
   expect(() => evaluateBudget(p, [attempt({ startedAt: "2026-11-30T00:00:00Z", outcome: "pending" }), attempt({ outcome: "failed" })], meta, now)).toThrow(/allowance/);
   expect(evaluateBudget(p, [attempt({ startedAt: "2026-11-30T00:00:00Z" })], meta, now).ceilingMicros).toBe(100);
+  expect(() => evaluateBudget(p, [attempt({ startedAt: "2026-11-30T00:00:00Z", outcome: "uncertain" }), attempt({ outcome: "failed" })], meta, now)).toThrow(/allowance/);
 });
 it("blocks provider dispatch until configuration exists and consumes configured exposure", async () => {
   const store = new MemoryStore();

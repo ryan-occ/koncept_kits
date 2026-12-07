@@ -53,6 +53,7 @@ describe("AI accounting", () => {
     await expect(accountAttempt({ ...budget, beginAiAttempt: async () => { throw new Error("offline"); }, finishAiAttempt: vi.fn() }, meta, run)).rejects.toThrow("offline");
     expect(run).not.toHaveBeenCalled();
     const store = new MemoryStore();
+    await store.setBudgetPolicy(testPolicy);
     await expect(accountAttempt({ ...budget, beginAiAttempt: a => store.beginAiAttempt(a), finishAiAttempt: async () => { throw new Error("offline"); } }, meta, run)).rejects.toThrow("offline");
     expect(run).toHaveBeenCalledTimes(1);
     const rows = await store.listAiAttempts(since);

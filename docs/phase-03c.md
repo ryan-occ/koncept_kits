@@ -1,0 +1,7 @@
+# Phase 03C — Atomic budget admission
+
+The attempt row is the reservation. PostgreSQL serializes policy writes, admission and settlement using a transaction-scoped advisory lock (separate from build and schema locks). Admission reads the policy and exposure after acquiring the lock, uses the database clock, validates the configured envelope and inserts the pending row before COMMIT. The provider is called only after admission returns. A commit ambiguity fails closed; any surviving reservation remains counted. No provider I/O holds the transaction or lock.
+
+MemoryStore uses synchronous evaluation and insertion for mock/local tests. Exact duplicate settlement is idempotent; conflicting settlement is rejected. Pending and uncertain exposure carries across UTC periods. All other attempts consume their full configured envelope for their admission period; no charge or refund is inferred from a failed response. Policy reductions do not cancel already admitted requests. All application instances must run this version and use the same database; external provider activity and unverified price envelopes cannot be bounded by this mechanism. No production pricing is configured.
+
+Verification uses synthetic pricing, a simulated provider callback and separate disposable PostgreSQL databases. The reservation test races twelve requests against one allowance, verifies only one dispatch, checks durable evidence before dispatch and tests duplicate/conflicting settlement. Infrastructure failure injection and provider invoice reconciliation are not part of these tests.

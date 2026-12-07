@@ -43,12 +43,12 @@ export function evaluateBudget(policy: BudgetPolicy | null, attempts: AiAttempt[
   if (!rate) throw new BudgetError("AI_BUDGET_UNCONFIGURED", "No current configured price envelope for this AI operation.");
   const day = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
   const month = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1);
-  const live = attempts.filter(a => a.mode === "live" && (Date.parse(a.startedAt) >= month || a.outcome === "pending"));
+  const live = attempts.filter(a => a.mode === "live" && (Date.parse(a.startedAt) >= month || (a.outcome === "pending" || a.outcome === "uncertain")));
   // A historical or ambiguous charge with no recorded ceiling is not zero.
   if (live.some(a => !Number.isSafeInteger(a.ceilingMicros) || (a.ceilingMicros ?? 0) <= 0))
     throw new BudgetError("AI_BUDGET_UNKNOWN", "Unpriced recorded usage prevents safe budget evaluation.");
   const sum = (rows: AiAttempt[]) => rows.reduce((n, a) => n + BigInt(a.ceilingMicros!), 0n);
-  const today = live.filter(a => Date.parse(a.startedAt) >= day || a.outcome === "pending");
+  const today = live.filter(a => Date.parse(a.startedAt) >= day || (a.outcome === "pending" || a.outcome === "uncertain"));
   const quote = BigInt(rate.maxRequestMicros);
   const limits = p.operations[operation.parse(meta.operation)];
   const checks: [bigint, number][] = [

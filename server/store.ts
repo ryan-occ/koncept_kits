@@ -1,4 +1,4 @@
-import { BudgetPolicySchema, type BudgetPolicy } from "./ai-budget";
+import { BudgetError, evaluateBudget, BudgetPolicySchema, type BudgetPolicy } from "./ai-budget";
 import type { AiAttempt, AiAttemptResult } from "./ai-accounting";
 /**
  * Persistence for a single-user studio: builds, one current drawing set per
@@ -136,8 +136,22 @@ export class MemoryStore implements Store {
   async getBudgetPolicy() { return structuredClone(this.budgetPolicy); }
   async setBudgetPolicy(policy: BudgetPolicy) { this.budgetPolicy = structuredClone(BudgetPolicySchema.parse(policy)); }
   private aiAttempts = new Map<string, AiAttempt>();
-  async beginAiAttempt(attempt: AiAttempt) { if (this.aiAttempts.has(attempt.id)) throw new Error("Duplicate AI attempt"); this.aiAttempts.set(attempt.id, structuredClone(attempt)); }
-  async finishAiAttempt(id: string, result: AiAttemptResult) { const prior = this.aiAttempts.get(id); if (!prior || prior.outcome !== "pending") throw new Error("AI attempt not pending"); this.aiAttempts.set(id, structuredClone({ ...prior, ...result })); }
+  async beginAiAttempt(attempt: AiAttempt) {
+    if (this.aiAttempts.has(attempt.id)) throw new Error("Duplicate AI attempt");
+    if (attempt.outcome !== "pending") throw new Error("New AI attempt must be pending");
+    const now = new Date();
+    const quote = attempt.mode === "live" ? evaluateBudget(this.budgetPolicy, [...this.aiAttempts.values()], attempt, now) : undefined;
+    this.aiAttempts.set(attempt.id, structuredClone({ ...attempt, ...quote, startedAt: now.toISOString() }));
+  }
+  async finishAiAttempt(id: string, result: AiAttemptResult) {
+    const prior = this.aiAttempts.get(id);
+    if (!prior) throw new Error("AI attempt not found");
+    if (prior.outcome !== "pending") {
+      if (sameSettlement(prior, result)) return;
+      throw new Error("Conflicting AI attempt settlement");
+    }
+    this.aiAttempts.set(id, structuredClone({ ...prior, ...result }));
+  }
   async listAiAttempts(since: Date) { return [...this.aiAttempts.values()].filter(a => new Date(a.startedAt) >= since).map(a => structuredClone(a)); }
   private usage: Array<{ kind: string; at: Date }> = [];
 
@@ -404,6 +418,12 @@ const favoriteVehicle = (r: Row): FavoriteVehicle => ({
   ...(r.trim ? { trim: r.trim } : {}),
   groupName: r.group_name ?? "Favorites",
 });
+function sameSettlement(prior: AiAttempt, result: AiAttemptResult) {
+  return prior.outcome === result.outcome && prior.finishedAt === result.finishedAt &&
+    prior.inputTokens === result.inputTokens && prior.outputTokens === result.outputTokens &&
+    prior.webSearchCalls === result.webSearchCalls && prior.errorCode === result.errorCode;
+}
+const BUDGET_LOCK_KEY = "187440721002";
 export class PostgresStore implements Store {
   readonly kind = "postgres" as const;
   private pool: pg.Pool;
@@ -708,15 +728,58 @@ export class PostgresStore implements Store {
     const [row] = await this.q("SELECT policy FROM ai_budget_policy WHERE id = 1");
     return row ? BudgetPolicySchema.parse(row.policy) : null;
   }
+  private async budgetTransaction<T>(work: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+    const client = await this.pool.connect();
+    let broken = false;
+    try {
+      await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+      await client.query("SELECT pg_advisory_xact_lock($1::bigint)", [BUDGET_LOCK_KEY]);
+      const value = await work(client);
+      await client.query("COMMIT");
+      return value;
+    } catch (error) {
+      try { await client.query("ROLLBACK"); } catch { broken = true; }
+      throw error;
+    } finally { client.release(broken); }
+  }
   async setBudgetPolicy(policy: BudgetPolicy) {
-    await this.q("INSERT INTO ai_budget_policy (id, policy) VALUES (1, $1::jsonb) ON CONFLICT (id) DO UPDATE SET policy = EXCLUDED.policy, updated_at = now()", [JSON.stringify(BudgetPolicySchema.parse(policy))]);
+    const validated = BudgetPolicySchema.parse(policy);
+    await this.budgetTransaction(async client => {
+      await client.query("INSERT INTO ai_budget_policy (id, policy) VALUES (1, $1::jsonb) ON CONFLICT (id) DO UPDATE SET policy = EXCLUDED.policy, updated_at = now()", [JSON.stringify(validated)]);
+    });
   }
   async beginAiAttempt(attempt: AiAttempt) {
-    await this.q("INSERT INTO ai_attempts (id, started_at, snapshot) VALUES ($1, $2, $3::jsonb)", [attempt.id, attempt.startedAt, JSON.stringify(attempt)]);
+    try {
+      if (attempt.outcome !== "pending") throw new Error("New AI attempt must be pending");
+      await this.budgetTransaction(async client => {
+        const { rows: clock } = await client.query("SELECT clock_timestamp() AS now");
+        const now = new Date(clock[0].now);
+        let quote;
+        if (attempt.mode === "live") {
+          const { rows: policies } = await client.query("SELECT policy FROM ai_budget_policy WHERE id = 1");
+          const month = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+          const { rows } = await client.query("SELECT snapshot FROM ai_attempts WHERE started_at >= $1 OR snapshot->>'outcome' IN ('pending', 'uncertain')", [month]);
+          quote = evaluateBudget(policies[0]?.policy ?? null, rows.map(row => row.snapshot as AiAttempt), attempt, now);
+        }
+        const reserved = { ...attempt, ...quote, startedAt: now.toISOString() };
+        await client.query("INSERT INTO ai_attempts (id, started_at, snapshot) VALUES ($1, $2, $3::jsonb)", [reserved.id, reserved.startedAt, JSON.stringify(reserved)]);
+      });
+    } catch (error) {
+      if (error instanceof BudgetError || attempt.mode === "mock") throw error;
+      throw new BudgetError("AI_BUDGET_UNAVAILABLE", "AI budget reservation could not be confirmed.");
+    }
   }
   async finishAiAttempt(id: string, result: AiAttemptResult) {
-    const rows = await this.q("UPDATE ai_attempts SET snapshot = snapshot || $2::jsonb WHERE id = $1 AND snapshot->>'outcome' = 'pending' RETURNING id", [id, JSON.stringify(result)]);
-    if (rows.length !== 1) throw new Error("AI attempt not pending");
+    await this.budgetTransaction(async client => {
+      const { rows } = await client.query("SELECT snapshot FROM ai_attempts WHERE id = $1 FOR UPDATE", [id]);
+      if (!rows.length) throw new Error("AI attempt not found");
+      const prior = rows[0].snapshot as AiAttempt;
+      if (prior.outcome !== "pending") {
+        if (sameSettlement(prior, result)) return;
+        throw new Error("Conflicting AI attempt settlement");
+      }
+      await client.query("UPDATE ai_attempts SET snapshot = snapshot || $2::jsonb WHERE id = $1", [id, JSON.stringify(result)]);
+    });
   }
   async listAiAttempts(since: Date): Promise<AiAttempt[]> {
     const rows = await this.q("SELECT snapshot FROM ai_attempts WHERE started_at >= $1 ORDER BY started_at, id", [since]);
